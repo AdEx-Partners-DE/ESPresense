@@ -26,6 +26,9 @@ endif()
 if(FW_RUN_ID)
   list(APPEND FW_DEFS "RUN_ID=\"${FW_RUN_ID}\"")
 endif()
+if(FORK_BUILD)
+  list(APPEND FW_DEFS "FORK_BUILD=\"${FORK_BUILD}\"")
+endif()
 
 # BLE axis (accelerometer) decoding is compiled out unless requested with -DBLE_AXIS=ON.
 if(BLE_AXIS)
