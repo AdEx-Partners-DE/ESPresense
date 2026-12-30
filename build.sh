@@ -17,7 +17,8 @@ case "$ENV" in *-verbose) DEFAULTS="$DEFAULTS;sdkconfig.verbose" ;; esac
 [ $# -eq 0 ] && set -- build
 # The env var wins over any IDF_TARGET a CI image pre-set (esp-idf-ci-action defaults to esp32).
 export IDF_TARGET="$TARGET"
+FORK_BUILD="${FORK_BUILD:-$(git rev-parse --short HEAD 2>/dev/null || echo fork)}"
 exec idf.py -B "build/$ENV" -DSDKCONFIG="build/$ENV/sdkconfig" \
   -DSDKCONFIG_DEFAULTS="$DEFAULTS" -DFW_ENV="$ENV" \
   ${FW_VERSION:+-DFW_VERSION="$FW_VERSION"} ${FW_BRANCH:+-DFW_BRANCH="$FW_BRANCH"} \
-  ${FW_RUN_ID:+-DFW_RUN_ID="$FW_RUN_ID"} "$@"
+  ${FW_RUN_ID:+-DFW_RUN_ID="$FW_RUN_ID"} -DFORK_BUILD="$FORK_BUILD" "$@"

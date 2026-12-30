@@ -17,9 +17,9 @@
 #include "string_utils.h"
 
 // Defined in main.cpp: full-message dispatch and the online and discovery flags.
-void onMqttMessage(const char* topic, const char* payload);
-extern bool online, sentDiscovery;
-extern int reconnectTries;
+void onMqttMessage(const char* topic, const char* payload, bool retained);
+extern std::atomic<bool> online, sentDiscovery;
+extern std::atomic<int> reconnectTries;
 extern std::string setTopic, configTopic;
 
 // Discovery topics announced since connecting; PruneStaleDiscovery deletes retained configs not in it.
@@ -38,6 +38,7 @@ esp_timer_handle_t pruneTimer = nullptr;
 int pruneSubscribeId = -1;   // msg id of that subscribe; its SUBACK starts the window
 bool pruneArmed = false;     // discovery done: announcedTopics is complete
 bool skippingMessage = false;  // later chunks of an own-discovery message
+bool messageRetained = false;  // retain flag captured on first chunk
 
 // Our own discovery configs never reach onMqttMessage, which would read any .../config topic as
 // a BLE device config.
@@ -120,12 +121,13 @@ void onEvent(void*, esp_event_base_t, int32_t id, void* data) {
             // Large messages arrive in chunks; the topic only comes with the first one.
             if (ev->current_data_offset == 0) {
                 topicBuffer.assign(ev->topic, ev->topic_len);
+                messageRetained = (ev->retain != 0);
                 payloadBuffer.clear();
                 payloadBuffer.reserve(ev->total_data_len);
             }
             payloadBuffer.append(ev->data, ev->data_len);
             if (ev->current_data_offset + ev->data_len >= ev->total_data_len) {
-                onMqttMessage(topicBuffer.c_str(), payloadBuffer.c_str());
+                onMqttMessage(topicBuffer.c_str(), payloadBuffer.c_str(), messageRetained);
                 payloadBuffer.clear();
                 payloadBuffer.shrink_to_fit();
             }
@@ -264,7 +266,7 @@ void commonDiscovery() {
 #ifdef FIRMWARE
     doc["dev"]["mf"] = "ESPresense (" FIRMWARE ")";
 #endif
-    doc["dev"]["cu"] = "http://" + localIp;
+    doc["dev"]["cu"] = "http://" + getLocalIp();
     // Model shows what the node is when a template named it; the chip moves to hardware version.
     if (board.empty()) {
         doc["dev"]["mdl"] = chipModel();

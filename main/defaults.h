@@ -86,7 +86,9 @@
 #elif defined(ESP32C6)
 #define DEFAULT_MAX_FINGERPRINTS (BLE_AXIS ? 190 : 200)
 #else
-#define DEFAULT_MAX_FINGERPRINTS (BLE_AXIS ? 42 : 45)
+// NeighborMap intercepts node beacons before fingerprint allocation (freeing ~19 slots on classic ESP32),
+// so 35 still increases effective non-node capacity while keeping >10 KB extra DRAM headroom.
+#define DEFAULT_MAX_FINGERPRINTS (BLE_AXIS ? 33 : 35)
 #endif
 
 // Receiver offset (rx_offset_rssi, added to every reading): 0 on every chip. A board that reads

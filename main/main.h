@@ -1,6 +1,7 @@
 #pragma once
 #include <ArduinoJson.h>
 
+#include <atomic>
 #include <string>
 
 #include "Battery.h"
@@ -55,11 +56,11 @@ TaskHandle_t scanTaskHandle;
 
 unsigned long updateStartedMillis = 0;
 unsigned long lastTeleMillis = 0;
-int reconnectTries = 0;
+std::atomic<int> reconnectTries{0};
 int teleFails = 0;
 int reportFailed = 0;
-bool online = false;         // Have we successfully sent status=online
-bool sentDiscovery = false;  // Have we successfully sent discovery
+std::atomic<bool> online{false};         // Have we successfully sent status=online
+std::atomic<bool> sentDiscovery{false};  // Have we successfully sent discovery
 UBaseType_t bleStack = 0;
 
 int ethernetType = 0;

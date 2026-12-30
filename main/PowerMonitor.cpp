@@ -14,7 +14,7 @@
 #include "util.h"
 
 // Defined in main.cpp: set once status=online has gone out.
-extern bool online;
+extern std::atomic<bool> online;
 
 namespace PowerMonitor {
 namespace {

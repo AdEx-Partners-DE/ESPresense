@@ -90,10 +90,17 @@ void test_record_mean_stddev_rssi_bounds_and_saturation(void) {
     // Saturation at n=65535 (no wrap to 0)
     for (int i = 0; i < 65540; i++) nm.record(0x222222, -60);
 
-    // Fill to 48 entries + 2 extras dropped
+    // Fill to 48 node entries + 2 extra nodes dropped, THEN add all 9 reserved ref beacons (r51..r59) — none dropped!
     for (uint32_t id = 1; id <= 47; id++) nm.record(id, -80);
     TEST_ASSERT_EQUAL_UINT(48, nm.currentLiveCount());
     TEST_ASSERT_EQUAL_UINT16(2, nm.currentLiveDropped());
+    for (uint32_t minor = 51; minor <= 59; minor++) nm.record(NeighborMap::REF_KEY_FLAG | minor, -65);
+    TEST_ASSERT_EQUAL_UINT(57, nm.currentLiveCount());
+    TEST_ASSERT_EQUAL_UINT16(2, nm.currentLiveDropped());
+    // 10th distinct ref key is dropped without evicting any node or ref
+    nm.record(NeighborMap::REF_KEY_FLAG | 60u, -65);
+    TEST_ASSERT_EQUAL_UINT(57, nm.currentLiveCount());
+    TEST_ASSERT_EQUAL_UINT16(3, nm.currentLiveDropped());
 
     TEST_ASSERT_FALSE(nm.tick(1000, 10));
     TEST_ASSERT_FALSE(nm.tick(1199, 10));
@@ -110,9 +117,9 @@ void test_record_mean_stddev_rssi_bounds_and_saturation(void) {
     TEST_ASSERT_FALSE(nm.tick(1215, 10));
 }
 
-void test_shared_formatter_valid_json_worst_case_48_entries(void) {
+void test_shared_formatter_valid_json_worst_case_57_entries(void) {
     // Test empty / no snapshot first
-    char buf[1536];
+    char buf[1792];
     size_t elen = NeighborMap::formatEntries(buf, sizeof(buf), 0, nullptr, 0, 0, false);
     TEST_ASSERT_GREATER_THAN_UINT(10, elen);
     DynamicJsonDocument doc(8192);
@@ -120,20 +127,21 @@ void test_shared_formatter_valid_json_worst_case_48_entries(void) {
     TEST_ASSERT_EQUAL_UINT32(0u, doc["w"].as<uint32_t>());
     TEST_ASSERT_EQUAL_UINT32(0u, doc["drop"].as<uint32_t>());
 
-    // Worst-case 48 entries with maximum digits [-127,255,65535] and drop=65535
+    // Worst-case 57 entries (48 neighbors + 9 refs) with maximum digits [-127,255,65535] and drop=65535
     NeighborMap::SnapEntry worst[NeighborMap::MAX_ENTRIES];
     for (size_t i = 0; i < NeighborMap::MAX_ENTRIES; i++) {
-        uint32_t key = (i == 0) ? (NeighborMap::REF_KEY_FLAG | 59u) : static_cast<uint32_t>(0xabcdefu - i);
+        uint32_t key = (i < 9) ? (NeighborMap::REF_KEY_FLAG | static_cast<uint32_t>(51u + i))
+                               : static_cast<uint32_t>(0xabcdefu - i);
         worst[i] = NeighborMap::SnapEntry{key, -127, 255, 65535u};
     }
     size_t wlen = NeighborMap::formatEntries(buf, sizeof(buf), 5995400u, worst, NeighborMap::MAX_ENTRIES, 65535u, true);
-    TEST_ASSERT_GREATER_THAN_UINT(1000, wlen);
+    TEST_ASSERT_GREATER_THAN_UINT(1200, wlen);
     TEST_ASSERT_LESS_THAN_UINT(sizeof(buf), wlen);
     doc.clear();
     TEST_ASSERT_TRUE(deserializeJson(doc, buf, wlen) == DeserializationError::Ok);
     TEST_ASSERT_EQUAL_UINT32(5995400u, doc["w"].as<uint32_t>());
     TEST_ASSERT_EQUAL_UINT32(65535u, doc["drop"].as<uint32_t>());
-    TEST_ASSERT_EQUAL_UINT(48, doc["n"].as<JsonObject>().size());
+    TEST_ASSERT_EQUAL_UINT(57, doc["n"].as<JsonObject>().size());
     TEST_ASSERT_EQUAL_INT(-127, doc["n"]["r59"][0].as<int>());
     TEST_ASSERT_EQUAL_INT(255, doc["n"]["r59"][1].as<int>());
     TEST_ASSERT_EQUAL_INT(65535, doc["n"]["r59"][2].as<int>());
@@ -144,6 +152,28 @@ void test_shared_formatter_valid_json_worst_case_48_entries(void) {
     doc.clear();
     TEST_ASSERT_TRUE(deserializeJson(doc, small, slen) == DeserializationError::Ok);
     TEST_ASSERT_EQUAL_UINT32(7u, doc["drop"].as<uint32_t>());
+}
+
+void test_publish_retry_preserved_until_marked_published(void) {
+    NeighborMap nm;
+    nm.reset();
+    nm.record(0xa0eb7b, -70);
+    NeighborMap::LiveEntry tmpLive[NeighborMap::MAX_ENTRIES];
+    NeighborMap::SnapEntry tmpSnap[NeighborMap::MAX_ENTRIES];
+    size_t cnt = 0;
+    uint16_t drp = 0;
+    uint32_t doneWin = 0;
+    TEST_ASSERT_FALSE(nm.takeRotationBatch(100, 10, tmpLive, cnt, drp, doneWin));
+    TEST_ASSERT_TRUE(nm.takeRotationBatch(300, 10, tmpLive, cnt, drp, doneWin));
+    NeighborMap::computeSnapshot(tmpLive, cnt, tmpSnap);
+    nm.commitSnapshot(doneWin, tmpSnap, cnt, drp);
+    TEST_ASSERT_FALSE(nm.isPublishDue(309));
+    // Stays due across multiple retries when MQTT is disconnected
+    TEST_ASSERT_TRUE(nm.isPublishDue(310));
+    TEST_ASSERT_TRUE(nm.isPublishDue(315));
+    TEST_ASSERT_TRUE(nm.isPublishDue(320));
+    nm.markPublished();
+    TEST_ASSERT_FALSE(nm.isPublishDue(325));
 }
 
 void test_ntp_jump_empty_window_and_backward_time(void) {
@@ -172,7 +202,8 @@ int main(void) {
     RUN_TEST(test_ibeacon_node_id_parsing_and_rejections);
     RUN_TEST(test_ibeacon_ref_beacon_minor_51_to_59_boundaries);
     RUN_TEST(test_record_mean_stddev_rssi_bounds_and_saturation);
-    RUN_TEST(test_shared_formatter_valid_json_worst_case_48_entries);
+    RUN_TEST(test_shared_formatter_valid_json_worst_case_57_entries);
+    RUN_TEST(test_publish_retry_preserved_until_marked_published);
     RUN_TEST(test_ntp_jump_empty_window_and_backward_time);
     return UNITY_END();
 }

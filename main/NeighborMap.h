@@ -10,7 +10,9 @@
 
 class NeighborMap {
    public:
-    static constexpr size_t MAX_ENTRIES = 48;
+    static constexpr size_t MAX_NEIGHBORS = 48;
+    static constexpr size_t MAX_REFS = 9;
+    static constexpr size_t MAX_ENTRIES = MAX_NEIGHBORS + MAX_REFS;  // 48 nodes + 9 reserved ref beacons (r51..r59)
     static constexpr uint64_t WINDOW_SECS = 300;
     static constexpr uint32_t REF_KEY_FLAG = 0x80000000u;
 
@@ -47,6 +49,7 @@ class NeighborMap {
 
     void record(uint32_t key, int8_t rssi) {
         if (key == 0 || rssi >= 0 || rssi < -127) return;
+        size_t nodeCount = 0, refCount = 0;
         for (size_t i = 0; i < liveCount; i++) {
             if (live[i].key == key) {
                 if (live[i].n < 65535u) {
@@ -57,8 +60,11 @@ class NeighborMap {
                 }
                 return;
             }
+            if (live[i].key & REF_KEY_FLAG) refCount++;
+            else nodeCount++;
         }
-        if (liveCount >= MAX_ENTRIES) {
+        bool isRef = (key & REF_KEY_FLAG) != 0;
+        if (liveCount >= MAX_ENTRIES || (isRef ? refCount >= MAX_REFS : nodeCount >= MAX_NEIGHBORS)) {
             if (liveDropped < 65535u) liveDropped++;
             return;
         }
@@ -115,11 +121,17 @@ class NeighborMap {
         hasSnap = true;
     }
 
-    // Step 3: check if staggered publish deadline has elapsed.
+    // Step 3: peek/mark publish due separately so MQTT disconnect can retry until next window.
+    bool isPublishDue(uint64_t nowSecs) const {
+        return pubPending && hasSnap && nowSecs >= pubDueAt;
+    }
+
+    void markPublished() { pubPending = false; }
+
     bool takePublishDue(uint64_t nowSecs) {
-        if (pubPending && nowSecs >= pubDueAt) {
+        if (isPublishDue(nowSecs)) {
             pubPending = false;
-            return hasSnap;
+            return true;
         }
         return false;
     }

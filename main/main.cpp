@@ -2,15 +2,38 @@
 #include "main.h"
 
 #include <atomic>
+#include <cstdio>
+#include <cstring>
 
 #include "Neighbors.h"
+#include "OtaGuardLogic.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
+#include "freertos/portmacro.h"
 
 #include "SettingsMigration.h"
 
 static std::atomic<UBaseType_t> recStack{0};
 static std::atomic<unsigned long> loopHeartbeatMs{0};
+static std::atomic<bool> telePublishedOnce{false};
+static portMUX_TYPE ipMux = portMUX_INITIALIZER_UNLOCKED;
+static char localIpBuf[16] = "0.0.0.0";
+
+void setLocalIp(const std::string &ip) {
+    char tmp[16];
+    std::snprintf(tmp, sizeof(tmp), "%s", ip.empty() ? "0.0.0.0" : ip.c_str());
+    portENTER_CRITICAL(&ipMux);
+    std::memcpy(localIpBuf, tmp, sizeof(localIpBuf));
+    portEXIT_CRITICAL(&ipMux);
+}
+
+std::string getLocalIp() {
+    char tmp[16];
+    portENTER_CRITICAL(&ipMux);
+    std::memcpy(tmp, localIpBuf, sizeof(tmp));
+    portEXIT_CRITICAL(&ipMux);
+    return std::string(tmp);
+}
 
 // app0 size tells a Tasmota v11 layout (0x1D0000, left by SwitchbOTA) apart from ESPresense's own (0x1E0000)
 static const esp_partition_t *app0Partition() {
@@ -125,7 +148,7 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
     lastTeleMillis = now;
 
     doc.clear();
-    doc["ip"] = localIp;
+    doc["ip"] = getLocalIp();
     doc["uptime"] = esp_timer_get_time() / 1000000;
     // Why the last boot happened (panic, int_wdt, task_wdt, brownout...), for crashes in the field.
     static const char* const resetReasons[] = {"unknown", "poweron", "ext", "sw", "panic", "int_wdt", "task_wdt",
@@ -146,6 +169,7 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
     doc["pin_state"] = Network::pinState();
     if (int dr = Network::lastDisconnectReason()) doc["wifiDiscReason"] = dr;
     if (!Updater::isBootConfirmed()) doc["trial"] = true;
+    if (Updater::hasNvsError()) doc["nvsErr"] = true;
 #ifdef FORK_BUILD
     doc["build"] = FORK_BUILD;
 #else
@@ -174,8 +198,9 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
         doc["failed"] = reportFailed;
     if (teleFails > 0)
         doc["teleFails"] = teleFails;
-    if (reconnectTries > 0)
-        doc["reconnectTries"] = reconnectTries;
+    int rTries = reconnectTries.load(std::memory_order_relaxed);
+    if (rTries > 0)
+        doc["reconnectTries"] = rTries;
     auto maxHeap = maxAllocHeap();
     auto freeHeap = ::freeHeap();
     doc["freeHeap"] = freeHeap;
@@ -187,7 +212,12 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
     if (auto left = Mqtt::stackLeft()) doc["mqttStack"] = left;
     if (auto rStack = recStack.load(std::memory_order_relaxed)) doc["recStack"] = rStack;
 
-    if (pub(teleTopic.c_str(), 0, false, doc)) return true;
+    if (doc.overflowed())
+        Log.println("Telemetry JSON doc overflowed!");
+    if (pub(teleTopic.c_str(), 0, false, doc)) {
+        telePublishedOnce.store(true, std::memory_order_relaxed);
+        return true;
+    }
 
     teleFails++;
     log_e("Error after 10 tries sending telemetry (%d times since boot)", teleFails);
@@ -359,7 +389,7 @@ void setupNetwork() {
     Log.print("Count Ids:    ");
     Log.println(BleFingerprintCollection::countIds);
 
-    localIp = Network::localIP();
+    setLocalIp(Network::localIP());
     id = slugify(room);
     roomsTopic = CHANNEL + std::string("/rooms/") + id;
     statusTopic = roomsTopic + "/status";
@@ -402,7 +432,7 @@ static void setMqttUrl(const std::string &payload) {
     esp_restart();
 }
 
-void onMqttMessage(const char *topic, const char *payload) {
+void onMqttMessage(const char *topic, const char *payload, bool retained) {
     std::string const top = topic;
     std::string pay = payload;
 
@@ -461,6 +491,19 @@ void onMqttMessage(const char *topic, const char *payload) {
             changed = true;
         else if (Enrollment::Command(command, pay))
             changed = true;
+        else if (command == "update") {
+            // Only accept non-retained per-node OTA commands; never allow wildcard rooms/*/update/set or retained loops.
+            if (top != roomsTopic + "/update/set") {
+                Log.printf("Ignored wildcard update/set on %s\n", top.c_str());
+                return;
+            }
+            if (retained) {
+                Log.printf("Ignored retained update/set on %s\n", top.c_str());
+                return;
+            }
+            if (Updater::Command(command, pay))
+                changed = true;
+        }
         else if (Updater::Command(command, pay))
             changed = true;
         else if (Outputs::Command(command, pay))
@@ -500,13 +543,31 @@ void reconnectTask(void *) {
 
         static unsigned long mqttDownSinceMs = 0;
         static bool mqttDownReassocDone = false;
+        static unsigned long offPrimarySinceMs = 0;
 
         if (Network::isOnline() && Mqtt::connected()) {
             reconnectTries = 0;
             mqttDownSinceMs = 0;
             mqttDownReassocDone = false;
+            std::string pState = Network::pinState();
+            bool offPrimary = (pState == "backup" || pState == "avoid" || pState == "fallback");
+            if (offPrimary && !Settings::slurp("/wifi_bssid").empty()) {
+                unsigned long now = millis();
+                if (offPrimarySinceMs == 0) offPrimarySinceMs = now;
+                unsigned long returnIntervalMs = 1800000UL + static_cast<unsigned long>(CHIPID % 300U) * 1000UL;
+                if (now - offPrimarySinceMs >= returnIntervalMs && Mqtt::shortSessions() == 0) {
+                    offPrimarySinceMs = now;
+                    Log.printf("%u Off primary AP (%s) for >=30 min; trying return to pinned primary\n",
+                               (unsigned)xPortGetCoreID(), pState.c_str());
+                    if (Network::reconnectWifi(40, false))
+                        setLocalIp(Network::localIP());
+                }
+            } else {
+                offPrimarySinceMs = 0;
+            }
             continue;
         }
+        offPrimarySinceMs = 0;
         if (Network::isOnline() && !Mqtt::configured()) {
             reconnectTries = 0;
             setupMqtt();
@@ -533,7 +594,7 @@ void reconnectTask(void *) {
                 mqttDownReassocDone = true;
                 Log.println("MQTT down >10 min while IP set; re-associating WiFi once");
                 if (Network::reconnectWifi(40, false))
-                    localIp = Network::localIP();
+                    setLocalIp(Network::localIP());
                 continue;
             }
             if (Mqtt::shortSessions() >= 5) {
@@ -550,7 +611,7 @@ void reconnectTask(void *) {
                                (unsigned)xPortGetCoreID(), flapRecoveries, avoidCurrent ? 1 : 0);
                     if (!Network::reconnectWifi(40, avoidCurrent))
                         esp_restart();
-                    localIp = Network::localIP();
+                    setLocalIp(Network::localIP());
                 }
             }
             continue;
@@ -558,15 +619,16 @@ void reconnectTask(void *) {
 
         mqttDownSinceMs = 0;
         mqttDownReassocDone = false;
-        Log.printf("%u Network offline (try %d)\n", (unsigned)xPortGetCoreID(), reconnectTries + 1);
-        if (reconnectTries++ > 50) {
+        int curTry = reconnectTries.fetch_add(1, std::memory_order_relaxed);
+        Log.printf("%u Network offline (try %d)\n", (unsigned)xPortGetCoreID(), curTry + 1);
+        if (curTry > 50) {
             Log.println("Too many network reconnect attempts; Restarting");
             esp_restart();
         }
         Log.printf("%u Reconnecting to Network...\n", (unsigned)xPortGetCoreID());
         if (!Network::connect(ethernetType, 2, 40, Network::hostname(), false))
             esp_restart();
-        localIp = Network::localIP();
+        setLocalIp(Network::localIP());
     }
 }
 
@@ -789,9 +851,14 @@ void loop() {
         if (Network::isOnline()) {
             if (ipOnlineSinceMs == 0) ipOnlineSinceMs = lastSlowLoop;
             uint64_t upSec = esp_timer_get_time() / 1000000ULL;
+            // Load lastBle BEFORE reading fresh millis() so concurrent scanTask updates cannot cause underflow.
             unsigned long lastBle = BleFingerprintCollection::lastBleRxMs();
-            bool bleFresh = (lastBle != 0) && ((lastSlowLoop - lastBle) <= 45000UL);
-            if (upSec >= 600ULL && (lastSlowLoop - ipOnlineSinceMs) >= 120000UL && curAdv > initialAdverts && bleFresh)
+            unsigned long nowMs = millis();
+            bool bleFresh = (lastBle != 0) && ((nowMs - lastBle) <= 45000UL);
+            bool mqttConfirmed = telePublishedOnce.load(std::memory_order_relaxed) ||
+                                 (!publishTele && online.load(std::memory_order_relaxed));
+            if (OtaGuardLogic::canConfirmGood(upSec, nowMs - ipOnlineSinceMs,
+                                              curAdv > initialAdverts, bleFresh, mqttConfirmed))
                 Updater::ConfirmBootGood();
         } else {
             ipOnlineSinceMs = 0;

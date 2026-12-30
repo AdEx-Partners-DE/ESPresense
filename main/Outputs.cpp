@@ -13,7 +13,7 @@
 #include "util.h"
 
 // Defined in main.cpp: set once status=online (and the retained states) have gone out.
-extern bool online;
+extern std::atomic<bool> online;
 
 // Plain on/off outputs (relays, smart plug / Shelly outlets): the "outputs" setting on the
 // hardware endpoint, a JSON list such as

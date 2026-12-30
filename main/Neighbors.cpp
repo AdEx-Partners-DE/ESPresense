@@ -16,7 +16,7 @@ NeighborMap map;
 // Static BSS buffers accessed only from loopTask (zero stack > 512 B, zero heap churn).
 NeighborMap::LiveEntry workLive[NeighborMap::MAX_ENTRIES];
 NeighborMap::SnapEntry workSnap[NeighborMap::MAX_ENTRIES];
-char pubBuf[1536];
+char pubBuf[1792];
 std::atomic<uint32_t> interceptedCount{0};
 
 uint64_t currentWindowClockSecs() {
@@ -36,7 +36,8 @@ void record(uint32_t key, int8_t rssi) {
 uint32_t seenCount() { return interceptedCount.load(std::memory_order_relaxed); }
 
 size_t copySnapshotJson(char* buf, size_t cap) {
-    NeighborMap::SnapEntry entries[NeighborMap::MAX_ENTRIES];
+    // Re-entrant across loopTask and httpd task; 57 * 8 = 456 B stays below the 512 B stack limit.
+    NeighborMap::SnapEntry localSnap[NeighborMap::MAX_ENTRIES];
     size_t count = 0;
     uint32_t win = 0;
     uint16_t dropped = 0;
@@ -48,10 +49,10 @@ size_t copySnapshotJson(char* buf, size_t cap) {
         count = map.snapshotCount();
         dropped = map.snapshotDropped();
         if (count > NeighborMap::MAX_ENTRIES) count = NeighborMap::MAX_ENTRIES;
-        if (count > 0) std::memcpy(entries, map.snapshotEntries(), count * sizeof(NeighborMap::SnapEntry));
+        if (count > 0) std::memcpy(localSnap, map.snapshotEntries(), count * sizeof(NeighborMap::SnapEntry));
     }
     portEXIT_CRITICAL(&mux);
-    return NeighborMap::formatEntries(buf, cap, win, entries, count, dropped, hasSnap);
+    return NeighborMap::formatEntries(buf, cap, win, localSnap, count, dropped, hasSnap);
 }
 
 void tickPublish(uint32_t selfChipId, const std::string& topic) {
@@ -72,14 +73,20 @@ void tickPublish(uint32_t selfChipId, const std::string& topic) {
         portEXIT_CRITICAL(&mux);
     }
 
+    // Do NOT consume pubPending while MQTT is down; retry on subsequent ticks until next window.
+    if (!Mqtt::connected()) return;
     bool due = false;
     portENTER_CRITICAL(&mux);
-    due = map.takePublishDue(nowSecs);
+    due = map.isPublishDue(nowSecs);
     portEXIT_CRITICAL(&mux);
 
-    if (!due || !Mqtt::connected()) return;
+    if (!due) return;
     size_t len = copySnapshotJson(pubBuf, sizeof(pubBuf));
-    if (len > 0) pub(topic.c_str(), 0, false, pubBuf, len);
+    if (len > 0 && pub(topic.c_str(), 0, false, pubBuf, len)) {
+        portENTER_CRITICAL(&mux);
+        map.markPublished();
+        portEXIT_CRITICAL(&mux);
+    }
 }
 
 }  // namespace Neighbors

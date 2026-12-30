@@ -324,11 +324,21 @@ esp_err_t postHandler(httpd_req_t* req) {
     std::string body;
     if (!HttpWebServer::readBody(req, body)) return sendText(req, "413 Payload Too Large", "Not saved: these settings are over the 8 KB limit.");
 
-    // Refuse the whole save if a pin can't work on this chip, before anything is changed.
+    // Refuse the whole save if a pin or wifi_bssid is invalid, before anything is changed.
     // Keys missing from the body keep their stored value (#2582).
     std::string v;
     bool setsPin = false;
     for (auto* prm : endpoints[idx].params) {
+        if (prm->name == "wifi_bssid") {
+            if (formValue(body, prm->name, v) && !v.empty()) {
+                std::vector<std::string> parsed;
+                if (!Network::parseBssidList(v, parsed)) {
+                    Log.printf("POST %s refused: invalid wifi_bssid '%s'\n", p.c_str(), v.c_str());
+                    return sendText(req, "400 Bad Request", "Invalid wifi_bssid (expected up to 2 MAC addresses like AA:BB:CC:DD:EE:FF)");
+                }
+            }
+            continue;
+        }
         if (prm->pin == PinUse::None && !pinFieldsOf(prm)) continue;
         if (!formValue(body, prm->name, v)) continue;
         std::string err = checkPins(prm->name, prm->spec(), v, pinRules, setsPin);
@@ -341,6 +351,16 @@ esp_err_t postHandler(httpd_req_t* req) {
     bool ok = true;
     for (auto* prm : endpoints[idx].params) {
         if (!formValue(body, prm->name, v)) continue;
+        if (prm->name == "wifi_bssid") {
+            std::vector<std::string> parsed;
+            if (Network::parseBssidList(v, parsed)) {
+                v.clear();
+                for (size_t i = 0; i < parsed.size(); i++) {
+                    if (i) v += ",";
+                    v += parsed[i];
+                }
+            }
+        }
         prm->set(v);
         if (!prm->store()) ok = false;
         if (prm->onDisk) std::string().swap(prm->value);

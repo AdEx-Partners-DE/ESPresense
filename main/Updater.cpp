@@ -6,6 +6,7 @@
 #include "EspOta.h"
 #include "GUI.h"
 #include "HttpWebServer.h"
+#include "OtaGuardLogic.h"
 #include "Settings.h"
 #include "defaults.h"
 #include "esp_crt_bundle.h"
@@ -214,21 +215,23 @@ void MarkOtaSuccess() {
 }
 
 static bool bootConfirmedGood = false;
+static bool guardNvsError = false;
 
 bool isBootConfirmed() { return bootConfirmedGood; }
+bool hasNvsError() { return guardNvsError; }
 
-static uint8_t resetReasonPenalty(esp_reset_reason_t reason) {
+static OtaGuardLogic::ResetKind mapResetKind(esp_reset_reason_t reason) {
     switch (reason) {
         case ESP_RST_PANIC:
         case ESP_RST_INT_WDT:
         case ESP_RST_TASK_WDT:
         case ESP_RST_WDT:
-            return 2;
+            return OtaGuardLogic::ResetKind::PanicOrWatchdog;
         case ESP_RST_POWERON:
         case ESP_RST_BROWNOUT:
-            return 0;
+            return OtaGuardLogic::ResetKind::PowerOrBrownout;
         default:
-            return 1;
+            return OtaGuardLogic::ResetKind::SoftwareOrOther;
     }
 }
 
@@ -238,26 +241,38 @@ static uint64_t appShaTag(const esp_app_desc_t& desc) {
     return tag;
 }
 
-// Application-level self-rollback for bootloaders without CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE:
-// track the running image by its ELF SHA-256 prefix (not slot address). First boot of a new trial
-// image initializes fails=0; subsequent unconfirmed boots add weighted reset points (panic/WDT=2,
-// sw/other=1, poweron/brownout=0) and roll back at >= 6 to good_sha or a v5 ESP-IDF image.
+// Application-level self-rollback for bootloaders without CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE.
 void CheckBootRollback() {
     const esp_partition_t* running = esp_ota_get_running_partition();
     const esp_app_desc_t* curDesc = esp_app_get_description();
     if (!running || !curDesc) return;
     uint64_t curSha = appShaTag(*curDesc);
     nvs_handle_t h;
-    if (nvs_open("ota_guard", NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_open("ota_guard", NVS_READWRITE, &h) != ESP_OK) {
+        guardNvsError = true;
+        return;
+    }
     uint64_t goodSha = 0;
     uint64_t trialSha = 0;
     uint8_t fails = 0;
     nvs_get_u64(h, "good_sha", &goodSha);
     nvs_get_u64(h, "trial_sha", &trialSha);
     nvs_get_u8(h, "boot_fails", &fails);
-    if (goodSha == curSha) {
+
+    const esp_partition_t* other = esp_ota_get_next_update_partition(nullptr);
+    esp_app_desc_t otherDesc = {};
+    bool otherValid = other && esp_ota_get_partition_description(other, &otherDesc) == ESP_OK;
+
+    OtaGuardLogic::BootInput in{
+        curSha, goodSha, trialSha, fails, mapResetKind(esp_reset_reason()),
+        otherValid, otherValid ? appShaTag(otherDesc) : 0ULL,
+        otherValid && std::strncmp(otherDesc.idf_ver, "v5", 2) == 0,
+    };
+    auto dec = OtaGuardLogic::evaluateBoot(in);
+
+    if (dec.action == OtaGuardLogic::BootAction::ConfirmedGood) {
         bootConfirmedGood = true;
-        if (fails != 0 || trialSha != 0) {
+        if (dec.clearTrialOnConfirmed) {
             nvs_set_u8(h, "boot_fails", 0);
             nvs_set_u64(h, "trial_sha", 0);
             nvs_commit(h);
@@ -265,42 +280,31 @@ void CheckBootRollback() {
         nvs_close(h);
         return;
     }
-    if (trialSha != curSha) {
-        fails = 0;
-        trialSha = curSha;
-        nvs_set_u64(h, "trial_sha", trialSha);
-        nvs_set_u8(h, "boot_fails", fails);
-        nvs_commit(h);
+    if (dec.action == OtaGuardLogic::BootAction::RollbackToOther && other) {
+        Log.printf("OTA self-rollback: reverting %s -> %s\n", running->label, other->label);
+        // Only clear trial counters AFTER esp_ota_set_boot_partition succeeds.
+        if (esp_ota_set_boot_partition(other) == ESP_OK) {
+            nvs_set_u8(h, "boot_fails", 0);
+            nvs_set_u64(h, "trial_sha", 0);
+            nvs_commit(h);
+            nvs_close(h);
+            delay(100);
+            esp_restart();
+            return;
+        }
+        Log.println("OTA self-rollback failed: esp_ota_set_boot_partition error");
+        guardNvsError = true;
         nvs_close(h);
         return;
     }
-    uint8_t penalty = resetReasonPenalty(esp_reset_reason());
-    if (fails + penalty <= 255) fails = static_cast<uint8_t>(fails + penalty);
-    if (fails >= 6) {
-        const esp_partition_t* other = esp_ota_get_next_update_partition(nullptr);
-        esp_app_desc_t otherDesc;
-        if (other && esp_ota_get_partition_description(other, &otherDesc) == ESP_OK) {
-            uint64_t otherSha = appShaTag(otherDesc);
-            bool safeTarget = otherSha != curSha &&
-                              ((goodSha != 0 && otherSha == goodSha) || std::strncmp(otherDesc.idf_ver, "v5", 2) == 0);
-            if (safeTarget) {
-                Log.printf("OTA self-rollback: score %u on %s -> reverting to %s\n",
-                           (unsigned)fails, running->label, other->label);
-                nvs_set_u8(h, "boot_fails", 0);
-                nvs_set_u64(h, "trial_sha", 0);
-                nvs_commit(h);
-                nvs_close(h);
-                if (esp_ota_set_boot_partition(other) == ESP_OK) {
-                    delay(100);
-                    esp_restart();
-                }
-                return;
-            }
-            Log.printf("OTA self-rollback skipped: %s is neither good_sha nor v5\n", other->label);
-        }
+    if (dec.action == OtaGuardLogic::BootAction::RollbackBlocked) {
+        Log.printf("OTA self-rollback skipped: %s is not a safe target\n", other ? other->label : "none");
     }
-    nvs_set_u8(h, "boot_fails", fails);
-    nvs_commit(h);
+    if (nvs_set_u64(h, "trial_sha", dec.nextTrialSha) != ESP_OK ||
+        nvs_set_u8(h, "boot_fails", dec.nextFails) != ESP_OK ||
+        nvs_commit(h) != ESP_OK) {
+        guardNvsError = true;
+    }
     nvs_close(h);
 }
 
@@ -311,12 +315,23 @@ void ConfirmBootGood() {
     if (!running || !curDesc) return;
     uint64_t curSha = appShaTag(*curDesc);
     nvs_handle_t h;
-    if (nvs_open("ota_guard", NVS_READWRITE, &h) != ESP_OK) return;
-    nvs_set_u64(h, "good_sha", curSha);
-    nvs_set_u64(h, "trial_sha", 0);
-    nvs_set_u8(h, "boot_fails", 0);
-    nvs_commit(h);
+    if (nvs_open("ota_guard", NVS_READWRITE, &h) != ESP_OK) {
+        guardNvsError = true;
+        return;
+    }
+    esp_err_t e1 = nvs_set_u64(h, "good_sha", curSha);
+    esp_err_t e2 = nvs_set_u64(h, "trial_sha", 0);
+    esp_err_t e3 = nvs_set_u8(h, "boot_fails", 0);
+    esp_err_t e4 = (e1 == ESP_OK && e2 == ESP_OK && e3 == ESP_OK) ? nvs_commit(h) : ESP_FAIL;
+    uint64_t verifySha = 0;
+    esp_err_t e5 = (e4 == ESP_OK) ? nvs_get_u64(h, "good_sha", &verifySha) : ESP_FAIL;
     nvs_close(h);
+    if (e5 != ESP_OK || verifySha != curSha) {
+        guardNvsError = true;
+        Log.println("OTA guard NVS confirm/readback failed; keeping trial=true");
+        return;
+    }
+    guardNvsError = false;
     bootConfirmedGood = true;
     Log.printf("OTA self-rollback guard confirmed partition %s\n", running->label);
 }

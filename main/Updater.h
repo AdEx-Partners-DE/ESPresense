@@ -12,4 +12,5 @@ void MarkOtaSuccess();
 void CheckBootRollback();
 void ConfirmBootGood();
 bool isBootConfirmed();
+bool hasNvsError();
 }  // namespace Updater

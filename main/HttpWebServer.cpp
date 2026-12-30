@@ -240,7 +240,7 @@ esp_err_t serveScan(httpd_req_t* req) {
 }
 
 esp_err_t serveNeighbors(httpd_req_t* req) {
-    static char httpNbrBuf[1536];
+    static char httpNbrBuf[1792];
     size_t len = Neighbors::copySnapshotJson(httpNbrBuf, sizeof(httpNbrBuf));
     if (len == 0) return sendJsonStr(req, "500 Internal Server Error", "{\"error\":\"neighbors format failed\"}");
     commonHeaders(req);

@@ -47,14 +47,14 @@ std::atomic<int> lastDiscReason{0};
 std::atomic<const char*> currentPinState{"unpinned"};
 
 bool ethHasIp();
-bool waitForIp(int seconds, std::function<void()> kick, unsigned kickEveryMs);
+bool waitForIp(int seconds, std::function<void()> kick, unsigned kickEveryMs, bool allowWaitLoop);
 
 bool parseSingleBssid(const std::string& token, uint8_t out[6], std::string& norm) {
     return BssidParser::parseSingle(token, out, norm);
 }
 
 bool connectWifiPhase(const std::string& ssid, const std::string& pw, const uint8_t* pinnedBssid,
-                      int seconds, const char* phaseLabel) {
+                      int seconds, const char* phaseLabel, bool allowWaitLoop) {
     if (seconds == 0) return false;
     wifi_config_t sta = {};
     strncpy((char*)sta.sta.ssid, ssid.c_str(), sizeof(sta.sta.ssid) - 1);
@@ -110,7 +110,7 @@ bool connectWifiPhase(const std::string& ssid, const std::string& pw, const uint
                 staConnecting = esp_wifi_connect() == ESP_OK;
             }
         }
-    }, 1000);
+    }, 1000, allowWaitLoop);
     return ok;
 }
 
@@ -137,7 +137,7 @@ bool bestOtherAp(const std::string& ssid, const uint8_t avoid[6], uint8_t out[6]
     return found;
 }
 
-bool connectWifiOrdered(int wifiWaitSeconds, bool avoidCurrent, const uint8_t* avoidBssid) {
+bool connectWifiOrdered(int wifiWaitSeconds, bool avoidCurrent, const uint8_t* avoidBssid, bool allowWaitLoop) {
     std::string ssid = Settings::slurp("/wifi-ssid");
     std::string pw = Settings::slurp("/wifi-password");
     if (ssid.empty()) return false;
@@ -148,66 +148,76 @@ bool connectWifiOrdered(int wifiWaitSeconds, bool avoidCurrent, const uint8_t* a
 
     bool ok = false;
     bool forever = wifiWaitSeconds < 0;
-    int budget = forever ? 60 : wifiWaitSeconds;
+    unsigned long deadlineMs = forever ? 0UL : (millis() + static_cast<unsigned long>(wifiWaitSeconds) * 1000UL);
+    auto remSec = [&]() -> int {
+        if (forever) return 60;
+        unsigned long now = millis();
+        long diff = static_cast<long>(deadlineMs - now);
+        if (diff <= 0) return 0;
+        return static_cast<int>((static_cast<unsigned long>(diff) + 999UL) / 1000UL);
+    };
 
     if (!bssidStrs.empty()) {
-        // Phase budget fits inside 40 s reconnect window: 12 s primary, 12 s backup, >= 16 s free fallback (or -1 if forever).
-        // When avoidCurrent is set, skip whichever pinned BSSID matches the flapping AP (primary or backup).
-        if (bssidStrs.size() >= 1 && budget > 0) {
+        // Enforce a single absolute deadline across primary, backup, avoid scan, and free fallback
+        // (or -1 on the final fallback when wifiWaitSeconds < 0).
+        if (bssidStrs.size() >= 1 && remSec() > 0) {
             uint8_t b[6];
             std::string norm;
             if (parseSingleBssid(bssidStrs[0], b, norm)) {
                 bool skip = avoidCurrent && avoidBssid && memcmp(b, avoidBssid, 6) == 0;
                 if (!skip) {
-                    int w = budget > 12 ? 12 : budget;
+                    int w = remSec();
+                    if (w > 12) w = 12;
                     Log.printf(" [pin primary %s %ds]", norm.c_str(), w);
-                    ok = connectWifiPhase(ssid, pw, b, w, "primary");
-                    budget -= w;
+                    ok = connectWifiPhase(ssid, pw, b, w, "primary", allowWaitLoop);
                 }
             }
         }
-        if (!ok && bssidStrs.size() >= 2 && budget > 0) {
+        if (!ok && bssidStrs.size() >= 2 && remSec() > 0) {
             uint8_t b[6];
             std::string norm;
             if (parseSingleBssid(bssidStrs[1], b, norm)) {
                 bool skip = avoidCurrent && avoidBssid && memcmp(b, avoidBssid, 6) == 0;
                 if (!skip) {
-                    int w = budget > 12 ? 12 : budget;
+                    int w = remSec();
+                    if (w > 12) w = 12;
                     Log.printf(" [pin backup %s %ds]", norm.c_str(), w);
-                    ok = connectWifiPhase(ssid, pw, b, w, "backup");
-                    budget -= w;
+                    ok = connectWifiPhase(ssid, pw, b, w, "backup", allowWaitLoop);
                 }
             }
         }
-        if (!ok && avoidCurrent && avoidBssid && budget > 0) {
+        if (!ok && avoidCurrent && avoidBssid && remSec() > 2) {
             uint8_t other[6];
-            if (bestOtherAp(ssid, avoidBssid, other)) {
-                int w = budget > 12 ? 12 : budget;
+            if (bestOtherAp(ssid, avoidBssid, other) && remSec() > 0) {
+                int w = remSec();
+                if (w > 12) w = 12;
                 Log.printf(" [avoid->%02X:%02X:%02X:%02X:%02X:%02X %ds]",
                            other[0], other[1], other[2], other[3], other[4], other[5], w);
-                ok = connectWifiPhase(ssid, pw, other, w, "avoid");
-                budget -= w;
+                ok = connectWifiPhase(ssid, pw, other, w, "avoid", allowWaitLoop);
             }
         }
         if (!ok) {
-            int w = forever ? -1 : (budget >= 16 ? budget : 16);
-            Log.printf(" [pin fallback %ds]", w);
-            ok = connectWifiPhase(ssid, pw, nullptr, w, "fallback");
+            int w = forever ? -1 : remSec();
+            if (forever || w > 0) {
+                Log.printf(" [pin fallback %ds]", w);
+                ok = connectWifiPhase(ssid, pw, nullptr, w, "fallback", allowWaitLoop);
+            }
         }
     } else {
-        if (avoidCurrent && avoidBssid) {
+        if (avoidCurrent && avoidBssid && remSec() > 2) {
             uint8_t other[6];
-            if (bestOtherAp(ssid, avoidBssid, other)) {
-                int w = (!forever && budget < 12) ? budget : 12;
+            if (bestOtherAp(ssid, avoidBssid, other) && remSec() > 0) {
+                int w = remSec();
+                if (w > 12) w = 12;
                 Log.printf(" [avoid->%02X:%02X:%02X:%02X:%02X:%02X %ds]",
                            other[0], other[1], other[2], other[3], other[4], other[5], w);
-                ok = connectWifiPhase(ssid, pw, other, w, "avoid");
-                if (!forever) budget -= w;
+                ok = connectWifiPhase(ssid, pw, other, w, "avoid", allowWaitLoop);
             }
         }
         if (!ok) {
-            int w = forever ? -1 : (budget > 0 ? budget : 16);
-            ok = connectWifiPhase(ssid, pw, nullptr, w, "unpinned");
+            int w = forever ? -1 : remSec();
+            if (forever || w > 0)
+                ok = connectWifiPhase(ssid, pw, nullptr, w, "unpinned", allowWaitLoop);
         }
     }
     return ok;
@@ -268,15 +278,15 @@ std::string ipToStr(const esp_ip4_addr_t& ip) {
     return buf;
 }
 
-// Wait for an IP, running the caller's wait loop for LEDs/Improv. -1 = forever.
-bool waitForIp(int seconds, std::function<void()> kick, unsigned kickEveryMs) {
+// Wait for an IP, optionally running the boot wait loop for LEDs/Improv (disabled during runtime reconnectTask). -1 = forever.
+bool waitForIp(int seconds, std::function<void()> kick, unsigned kickEveryMs, bool allowWaitLoop) {
     unsigned long start = millis(), lastKick = millis();
     while (!(xEventGroupGetBits(events) & GOT_IP)) {
         if (kick && millis() - lastKick > kickEveryMs) {
             lastKick = millis();
             kick();
         }
-        delay(onWaitLoop ? onWaitLoop() : 100);
+        delay((allowWaitLoop && onWaitLoop) ? onWaitLoop() : 100);
         if (seconds >= 0 && millis() - start > (unsigned long)seconds * 1000UL) return false;
     }
     return true;
@@ -551,8 +561,8 @@ bool connect(int ethernetType, int ethernetWaitSeconds, int wifiWaitSeconds, con
             // Link up but no address yet is a switch port still in STP listening/learning (~30 s):
             // keep waiting rather than fall back to WiFi and end up on both.
             constexpr int kStpWait = 60;
-            if (waitForIp(ethernetWaitSeconds, nullptr, 0) ||
-                ((xEventGroupGetBits(events) & ETH_LINK) && waitForIp(kStpWait, nullptr, 0))) {
+            if (waitForIp(ethernetWaitSeconds, nullptr, 0, portal) ||
+                ((xEventGroupGetBits(events) & ETH_LINK) && waitForIp(kStpWait, nullptr, 0, portal))) {
                 Log.println(" connected Ethernet!");
                 return true;
             }
@@ -568,7 +578,7 @@ bool connect(int ethernetType, int ethernetWaitSeconds, int wifiWaitSeconds, con
     }
 
     Log.printf("Connecting to WiFi SSID '%s'", ssid.c_str());
-    bool ok = connectWifiOrdered(wifiWaitSeconds, false, nullptr);
+    bool ok = connectWifiOrdered(wifiWaitSeconds, false, nullptr, portal);
 
     if (!ok) {
         Log.println(" failed.");
@@ -598,7 +608,7 @@ bool reconnectWifi(int wifiWaitSeconds, bool avoidCurrent) {
         }
     }
     Log.printf("Re-associating WiFi (avoidCurrent=%d)", avoidCurrent ? 1 : 0);
-    bool ok = connectWifiOrdered(wifiWaitSeconds, avoidCurrent, hasCur ? curBssid : nullptr);
+    bool ok = connectWifiOrdered(wifiWaitSeconds, avoidCurrent, hasCur ? curBssid : nullptr, false);
     if (ok)
         Log.printf(" re-associated (%s %s ch=%d rssi=%d)\n",
                    currentPinState.load(std::memory_order_relaxed), bssid().c_str(), channel(), rssi());
