@@ -11,4 +11,5 @@ bool Command(std::string& command, std::string& pay);
 void MarkOtaSuccess();
 void CheckBootRollback();
 void ConfirmBootGood();
+bool isBootConfirmed();
 }  // namespace Updater

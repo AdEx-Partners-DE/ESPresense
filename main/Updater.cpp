@@ -97,6 +97,13 @@ static void giveUp(const std::string& url, const char* what, esp_err_t err, cons
 }
 
 void firmwareUpdate() {
+    if (!isBootConfirmed()) {
+        Log.println("Firmware update refused: current trial image not yet confirmed good (wait 600 s)");
+        Settings::remove("/update");
+        delay(200);
+        esp_restart();
+        return;
+    }
     if (!startsWith(updateUrl, "http")) {
         Log.println("Firmware update refused: explicit http(s) URL required in fork build");
         Settings::remove("/update");
@@ -208,6 +215,23 @@ void MarkOtaSuccess() {
 
 static bool bootConfirmedGood = false;
 
+bool isBootConfirmed() { return bootConfirmedGood; }
+
+static uint8_t resetReasonPenalty(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_PANIC:
+        case ESP_RST_INT_WDT:
+        case ESP_RST_TASK_WDT:
+        case ESP_RST_WDT:
+            return 2;
+        case ESP_RST_POWERON:
+        case ESP_RST_BROWNOUT:
+            return 0;
+        default:
+            return 1;
+    }
+}
+
 static uint64_t appShaTag(const esp_app_desc_t& desc) {
     uint64_t tag = 0;
     std::memcpy(&tag, desc.app_elf_sha256, sizeof(tag));
@@ -215,9 +239,9 @@ static uint64_t appShaTag(const esp_app_desc_t& desc) {
 }
 
 // Application-level self-rollback for bootloaders without CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE:
-// track the running image by its ELF SHA-256 prefix (not slot address). If a newly booted OTA
-// image fails 5 boots without reaching 60 s of stable MQTT or 120 s of continuous IP, revert to
-// the other slot only if it matches good_sha or is a v5 ESP-IDF image.
+// track the running image by its ELF SHA-256 prefix (not slot address). First boot of a new trial
+// image initializes fails=0; subsequent unconfirmed boots add weighted reset points (panic/WDT=2,
+// sw/other=1, poweron/brownout=0) and roll back at >= 6 to good_sha or a v5 ESP-IDF image.
 void CheckBootRollback() {
     const esp_partition_t* running = esp_ota_get_running_partition();
     const esp_app_desc_t* curDesc = esp_app_get_description();
@@ -245,9 +269,14 @@ void CheckBootRollback() {
         fails = 0;
         trialSha = curSha;
         nvs_set_u64(h, "trial_sha", trialSha);
+        nvs_set_u8(h, "boot_fails", fails);
+        nvs_commit(h);
+        nvs_close(h);
+        return;
     }
-    fails++;
-    if (fails >= 5) {
+    uint8_t penalty = resetReasonPenalty(esp_reset_reason());
+    if (fails + penalty <= 255) fails = static_cast<uint8_t>(fails + penalty);
+    if (fails >= 6) {
         const esp_partition_t* other = esp_ota_get_next_update_partition(nullptr);
         esp_app_desc_t otherDesc;
         if (other && esp_ota_get_partition_description(other, &otherDesc) == ESP_OK) {
@@ -255,7 +284,7 @@ void CheckBootRollback() {
             bool safeTarget = otherSha != curSha &&
                               ((goodSha != 0 && otherSha == goodSha) || std::strncmp(otherDesc.idf_ver, "v5", 2) == 0);
             if (safeTarget) {
-                Log.printf("OTA self-rollback: %u failed boots on %s -> reverting to %s\n",
+                Log.printf("OTA self-rollback: score %u on %s -> reverting to %s\n",
                            (unsigned)fails, running->label, other->label);
                 nvs_set_u8(h, "boot_fails", 0);
                 nvs_set_u64(h, "trial_sha", 0);
@@ -303,6 +332,10 @@ bool Command(std::string& command, std::string& pay) {
         prerelease = pay == "ON";
         spurt("/prerelease", toStr(prerelease));
     } else if (command == "update") {
+        if (!isBootConfirmed()) {
+            Log.println("OTA command refused: current trial image not yet confirmed good");
+            return true;
+        }
         if (!startsWith(pay, "http")) {
             Log.println("OTA command ignored: explicit http(s) URL required in fork build");
             Settings::remove("/update");

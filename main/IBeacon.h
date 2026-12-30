@@ -34,6 +34,37 @@ inline bool iBeaconUuid(const uint8_t* mfg, size_t len, uint8_t out[16]) {
     return true;
 }
 
+// ESPresense node self-beacon: UUID e5ca1ade-f007-ba11-0000-000000000000, big-endian major/minor = 24-bit CHIPID.
+inline bool iBeaconNodeId(const uint8_t* mfg, size_t len, uint32_t& outChipId) {
+    static constexpr uint8_t kNodeUuid[16] = {
+        0xe5, 0xca, 0x1a, 0xde, 0xf0, 0x07, 0xba, 0x11,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+    if (len != 25 || mfg[0] != 0x4c || mfg[1] != 0x00 || mfg[2] != 0x02 || mfg[3] != 0x15) return false;
+    if (memcmp(mfg + 4, kNodeUuid, 16) != 0) return false;
+    uint16_t major = (uint16_t(mfg[20]) << 8) | mfg[21];
+    uint16_t minor = (uint16_t(mfg[22]) << 8) | mfg[23];
+    uint32_t chip = (uint32_t(major) << 16) | minor;
+    if (chip == 0 || chip > 0xFFFFFFu) return false;
+    outChipId = chip;
+    return true;
+}
+
+// Static BlueCharm reference beacons: UUID 426c7565-4368-6172-6d42-6561636f6e73, major 3838, minor 51..59.
+inline bool iBeaconRefMinor(const uint8_t* mfg, size_t len, uint16_t& outMinor) {
+    static constexpr uint8_t kCharmUuid[16] = {
+        0x42, 0x6c, 0x75, 0x65, 0x43, 0x68, 0x61, 0x72,
+        0x6d, 0x42, 0x65, 0x61, 0x63, 0x6f, 0x6e, 0x73
+    };
+    if (len != 25 || mfg[0] != 0x4c || mfg[1] != 0x00 || mfg[2] != 0x02 || mfg[3] != 0x15) return false;
+    if (memcmp(mfg + 4, kCharmUuid, 16) != 0) return false;
+    uint16_t major = (uint16_t(mfg[20]) << 8) | mfg[21];
+    uint16_t minor = (uint16_t(mfg[22]) << 8) | mfg[23];
+    if (major != 3838 || minor < 51 || minor > 59) return false;
+    outMinor = minor;
+    return true;
+}
+
 // Decides which same-MAC fingerprint an advert feeds. Feed candidates newest first; a fingerprint
 // locked to the advert's UUID wins immediately, otherwise the newest fingerprint with no UUID yet,
 // otherwise none (caller creates one). A non-iBeacon advert takes the newest candidate.

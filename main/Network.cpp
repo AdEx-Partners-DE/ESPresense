@@ -251,6 +251,8 @@ void onWifi(void*, esp_event_base_t base, int32_t id, void* data) {
             staConnecting = false;
             esp_wifi_stop();
         }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
+        if (!onEth()) xEventGroupClearBits(events, GOT_IP);
     }
 #ifdef USE_ETHERNET
     else if (base == ETH_EVENT) {

@@ -171,6 +171,27 @@ bool Advert::getIBeaconCrc(uint16_t& out) const {
     return r;
 }
 
+bool Advert::getNodeOrRefKey(uint32_t& outKey) const {
+    bool r = false;
+    each([&](uint8_t t, const uint8_t* d, size_t l) {
+        if (t != BLE_HS_ADV_TYPE_MFG_DATA) return false;
+        uint32_t chip = 0;
+        if (iBeaconNodeId(d, l, chip)) {
+            outKey = chip;
+            r = true;
+            return true;
+        }
+        uint16_t minor = 0;
+        if (iBeaconRefMinor(d, l, minor)) {
+            outKey = 0x80000000u | minor;
+            r = true;
+            return true;
+        }
+        return false;
+    });
+    return r;
+}
+
 std::string Advert::getManufacturerData() const {
     std::string r;
     each([&](uint8_t t, const uint8_t* d, size_t l) {
@@ -564,6 +585,10 @@ bool AdvertiseRaw(const uint8_t* adv, size_t len) {
     struct ble_gap_adv_params p = {};
     p.conn_mode = BLE_GAP_CONN_MODE_NON;
     p.disc_mode = BLE_GAP_DISC_MODE_NON;
+    // 1.000..1.285 s interval (0.625 ms units): ~90% less inter-node BLE airtime while still
+    // yielding ~250 samples per 300-s NeighborMap window.
+    p.itvl_min = 1600;
+    p.itvl_max = 2056;
     advertising = ble_gap_adv_start(ownAddrType, nullptr, BLE_HS_FOREVER, &p, gapEvent, nullptr) == 0;
     return advertising;
 }

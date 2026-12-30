@@ -1,12 +1,16 @@
 #define VAR_DECLS
 #include "main.h"
 
+#include <atomic>
+
+#include "Neighbors.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 
 #include "SettingsMigration.h"
 
-static UBaseType_t tmrStack = 0;
+static std::atomic<UBaseType_t> recStack{0};
+static std::atomic<unsigned long> loopHeartbeatMs{0};
 
 // app0 size tells a Tasmota v11 layout (0x1D0000, left by SwitchbOTA) apart from ESPresense's own (0x1E0000)
 static const esp_partition_t *app0Partition() {
@@ -66,11 +70,12 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
     }
 
     if (Mqtt::connectedForMs() >= 60000UL) {
-        Updater::ConfirmBootGood();
         Mqtt::resetShortSessions();
     }
 
-    if (discovery && !sentDiscovery && Mqtt::connectedForMs() >= 60000UL) {
+    static unsigned long lastDiscoveryMs = 0;
+    bool discoveryDue = (lastDiscoveryMs == 0) || (millis() - lastDiscoveryMs >= 21600000UL);  // max once per 6 h
+    if (discovery && !sentDiscovery && discoveryDue && Mqtt::connectedForMs() >= 60000UL) {
         if (sendConnectivityDiscovery()
             && sendTeleSensorDiscovery("Uptime", EC_DIAGNOSTIC, "{{ value_json.uptime }}", DEVICE_CLASS_NONE, "s")
             && sendTeleSensorDiscovery("Free Mem", EC_DIAGNOSTIC, "{{ value_json.freeHeap }}", DEVICE_CLASS_NONE, "bytes")
@@ -103,6 +108,7 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
 #endif
         ) {
             sentDiscovery = true;
+            lastDiscoveryMs = millis();
             Mqtt::PruneStaleDiscovery();
         } else {
             Log.println("Error sending discovery");
@@ -139,6 +145,7 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
     doc["ch"] = curCh;
     doc["pin_state"] = Network::pinState();
     if (int dr = Network::lastDisconnectReason()) doc["wifiDiscReason"] = dr;
+    if (!Updater::isBootConfirmed()) doc["trial"] = true;
 #ifdef FORK_BUILD
     doc["build"] = FORK_BUILD;
 #else
@@ -178,7 +185,7 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
     doc["loopStack"] = uxTaskGetStackHighWaterMark(nullptr);
     doc["bleStack"] = bleStack;
     if (auto left = Mqtt::stackLeft()) doc["mqttStack"] = left;
-    if (tmrStack) doc["tmrStack"] = tmrStack;
+    if (auto rStack = recStack.load(std::memory_order_relaxed)) doc["recStack"] = rStack;
 
     if (pub(teleTopic.c_str(), 0, false, doc)) return true;
 
@@ -470,71 +477,105 @@ void setupMqtt() {
     if (MqttUrl::supported(mqttUri)) Mqtt::Setup(mqttUri, mqttUser, mqttPass, Network::hostname(), statusTopic, mqttCa);
 }
 
-// Every 3 s: bring the network back if it dropped, kick MQTT, and give up (restart) after 50
-// tries. Also detects persistent short-session MQTT flapping (>= 5 sessions < 60 s) and triggers
-// a rate-limited, jittered WiFi re-association (avoiding the flapping AP).
-void reconnect(TimerHandle_t timer) {
+// Dedicated reconnect & watchdog task (decoupled from FreeRTOS timer service task so 40-s WiFi
+// reconnects never starve timers). Also monitors loopTask heartbeat (120 s) and never reboots on
+// a pure MQTT broker outage while WiFi stays healthy (letting esp-mqtt's 3..6 s jitter work).
+void reconnectTask(void *) {
     static unsigned long lastFlapRecoveryMs = 0;
     static unsigned int flapRecoveries = 0;
-    tmrStack = uxTaskGetStackHighWaterMark(nullptr);
 
-    if (Network::isOnline() && Mqtt::connected()) {
-        reconnectTries = 0;
-        return;
-    }
-    // No client: the server setting is unusable (ws://, a bad port) or setup ran short of memory.
-    // Retry setup, which recovers the latter; a restart wouldn't fix a bad setting.
-    if (Network::isOnline() && !Mqtt::configured()) {
-        reconnectTries = 0;
-        setupMqtt();
-        return;
-    }
+    // Initial per-chip stagger (0..2.999 s) avoids synchronized fleet ticks.
+    vTaskDelay(pdMS_TO_TICKS(CHIPID % 3000U));
 
-    unsigned long tStart = millis();
-    if (Network::isOnline() && Mqtt::shortSessions() >= 5) {
-        unsigned long now = tStart;
-        unsigned long cooldown = 600000UL + static_cast<unsigned long>(CHIPID % 120U) * 1000UL;
-        if (lastFlapRecoveryMs == 0 || now - lastFlapRecoveryMs >= cooldown) {
-            if (lastFlapRecoveryMs != 0 && now - lastFlapRecoveryMs > 1800000UL)
-                flapRecoveries = 0;
-            flapRecoveries++;
-            bool hasPin = !Settings::slurp("/wifi_bssid").empty();
-            // Unpinned nodes avoid the flapping AP immediately on recovery #1; pinned nodes retry primary once first.
-            bool avoidCurrent = !hasPin || (flapRecoveries >= 2);
-            lastFlapRecoveryMs = now;
-            Mqtt::resetShortSessions();
-            Log.printf("%u MQTT flapping detected (recovery #%u, avoidCurrent=%d); re-associating WiFi\n",
-                       (unsigned)xPortGetCoreID(), flapRecoveries, avoidCurrent ? 1 : 0);
-            if (!Network::reconnectWifi(40, avoidCurrent))
-                esp_restart();
-            localIp = Network::localIP();
-            Mqtt::reconnect();
-            if (timer && millis() - tStart > 2500UL) xTimerReset(timer, 0);
-            return;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        recStack.store(uxTaskGetStackHighWaterMark(nullptr), std::memory_order_relaxed);
+
+        // Software heartbeat watchdog for loopTask (Task WDT only watches idle task).
+        unsigned long hb = loopHeartbeatMs.load(std::memory_order_relaxed);
+        uint64_t upSec = esp_timer_get_time() / 1000000ULL;
+        if (upSec > 60ULL && hb != 0 && (millis() - hb) > 120000UL) {
+            esp_system_abort("loopTask stuck >120s");
         }
-    }
 
-    Log.printf("%u Reconnect timer\n", (unsigned)xPortGetCoreID());
-    if (reconnectTries++ > 50) {
-        Log.println("Too many reconnect attempts; Restarting");
-        esp_restart();
-    }
-    if (!Network::isOnline()) {
+        static unsigned long mqttDownSinceMs = 0;
+        static bool mqttDownReassocDone = false;
+
+        if (Network::isOnline() && Mqtt::connected()) {
+            reconnectTries = 0;
+            mqttDownSinceMs = 0;
+            mqttDownReassocDone = false;
+            continue;
+        }
+        if (Network::isOnline() && !Mqtt::configured()) {
+            reconnectTries = 0;
+            setupMqtt();
+            continue;
+        }
+
+        if (Network::isOnline()) {
+            // WiFi has IP; never reboot on a short broker outage, and let esp-mqtt's 3..6 s jitter run.
+            // If MQTT stays down for >10 min, re-associate WiFi once (heals silent dead L2 link).
+            // Only restart after >60 min (+ jitter) without MQTT so a stuck mqtt task can never strand a node.
+            reconnectTries = 0;
+            unsigned long now = millis();
+            if (mqttDownSinceMs == 0) {
+                mqttDownSinceMs = now;
+                mqttDownReassocDone = false;
+            }
+            unsigned long downMs = now - mqttDownSinceMs;
+            unsigned long hardRestartMs = 3600000UL + static_cast<unsigned long>(CHIPID % 300U) * 1000UL;
+            if (downMs >= hardRestartMs) {
+                Log.println("MQTT unreachable for >60 min; restarting");
+                esp_restart();
+            }
+            if (!mqttDownReassocDone && downMs >= 600000UL) {
+                mqttDownReassocDone = true;
+                Log.println("MQTT down >10 min while IP set; re-associating WiFi once");
+                if (Network::reconnectWifi(40, false))
+                    localIp = Network::localIP();
+                continue;
+            }
+            if (Mqtt::shortSessions() >= 5) {
+                unsigned long cooldown = 600000UL + static_cast<unsigned long>(CHIPID % 120U) * 1000UL;
+                if (lastFlapRecoveryMs == 0 || now - lastFlapRecoveryMs >= cooldown) {
+                    if (lastFlapRecoveryMs != 0 && now - lastFlapRecoveryMs > 1800000UL)
+                        flapRecoveries = 0;
+                    flapRecoveries++;
+                    bool hasPin = !Settings::slurp("/wifi_bssid").empty();
+                    bool avoidCurrent = !hasPin || (flapRecoveries >= 2);
+                    lastFlapRecoveryMs = now;
+                    Mqtt::resetShortSessions();
+                    Log.printf("%u MQTT flapping detected (recovery #%u, avoidCurrent=%d); re-associating WiFi\n",
+                               (unsigned)xPortGetCoreID(), flapRecoveries, avoidCurrent ? 1 : 0);
+                    if (!Network::reconnectWifi(40, avoidCurrent))
+                        esp_restart();
+                    localIp = Network::localIP();
+                }
+            }
+            continue;
+        }
+
+        mqttDownSinceMs = 0;
+        mqttDownReassocDone = false;
+        Log.printf("%u Network offline (try %d)\n", (unsigned)xPortGetCoreID(), reconnectTries + 1);
+        if (reconnectTries++ > 50) {
+            Log.println("Too many network reconnect attempts; Restarting");
+            esp_restart();
+        }
         Log.printf("%u Reconnecting to Network...\n", (unsigned)xPortGetCoreID());
         if (!Network::connect(ethernetType, 2, 40, Network::hostname(), false))
             esp_restart();
         localIp = Network::localIP();
     }
-    Log.printf("%u Reconnecting to MQTT...\n", (unsigned)xPortGetCoreID());
-    Mqtt::reconnect();
-    if (timer && millis() - tStart > 2500UL) xTimerReset(timer, 0);
 }
 
 void connectToMqtt() {
     setupMqtt();
-    // Always started: besides MQTT, it brings the network back.
-    reconnectTimer = xTimerCreate("reconnectionTimer", pdMS_TO_TICKS(3000), pdTRUE, (void *)nullptr, reconnect);
-    xTimerStart(reconnectTimer, 0);
+    if (xTaskCreate(reconnectTask, "reconnectTask", 5120, nullptr, 1, nullptr) != pdPASS) {
+        Log.println("Failed to create reconnectTask; restarting");
+        esp_restart();
+    }
 }
 
 bool reportBuffer(BleFingerprint *f) {
@@ -584,7 +625,7 @@ void reportLoop() {
     GUI::Count(count);
 
     yield();
-    sendTelemetry(totalSeen, totalFpSeen, totalFpQueried, totalFpReported, count, fingerprintCount);
+    sendTelemetry(totalSeen + Neighbors::seenCount(), totalFpSeen, totalFpQueried, totalFpReported, count, fingerprintCount);
     yield();
 
     auto reported = 0;
@@ -729,16 +770,29 @@ void setup() {
  * SerialImprov, NTP, AXP192 and various sensor modules.
  */
 void loop() {
+    loopHeartbeatMs.store(millis(), std::memory_order_relaxed);
     reportLoop();
     static unsigned long lastSlowLoop = 0;
     if (millis() - lastSlowLoop > 5000) {
         lastSlowLoop = millis();
-        // Also confirm OTA image good after 120 s of continuous IP connectivity so a broker
-        // outage never rolls back healthy HTTP-reachable firmware.
+        Neighbors::tickPublish(CHIPID, roomsTopic + "/neighbors");
+        // Confirm trial OTA image good only after 600 s uptime (catches 4-5 min freezes),
+        // 120 s continuous IP connectivity, and proven BLE reception (adverts rising).
         static unsigned long ipOnlineSinceMs = 0;
+        static uint32_t initialAdverts = 0;
+        static bool haveInitAdv = false;
+        uint32_t curAdv = totalSeen + Neighbors::seenCount();
+        if (!haveInitAdv) {
+            initialAdverts = curAdv;
+            haveInitAdv = true;
+        }
         if (Network::isOnline()) {
             if (ipOnlineSinceMs == 0) ipOnlineSinceMs = lastSlowLoop;
-            else if (lastSlowLoop - ipOnlineSinceMs >= 120000UL) Updater::ConfirmBootGood();
+            uint64_t upSec = esp_timer_get_time() / 1000000ULL;
+            unsigned long lastBle = BleFingerprintCollection::lastBleRxMs();
+            bool bleFresh = (lastBle != 0) && ((lastSlowLoop - lastBle) <= 45000UL);
+            if (upSec >= 600ULL && (lastSlowLoop - ipOnlineSinceMs) >= 120000UL && curAdv > initialAdverts && bleFresh)
+                Updater::ConfirmBootGood();
         } else {
             ipOnlineSinceMs = 0;
         }

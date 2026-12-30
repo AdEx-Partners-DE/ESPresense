@@ -1,5 +1,8 @@
 #include "BleFingerprintCollection.h"
 
+#include <atomic>
+#include "Neighbors.h"
+
 #include "IBeacon.h"
 
 #include <algorithm>
@@ -167,6 +170,7 @@ TCallbackFingerprint onCountDel = nullptr;
 const TickType_t MAX_WAIT = pdMS_TO_TICKS(100);
 
 unsigned long lastCleanup = 0;
+std::atomic<unsigned long> lastAnyBleMs{0};
 SemaphoreHandle_t fingerprintMutex;
 SemaphoreHandle_t deviceConfigMutex;
 
@@ -220,9 +224,17 @@ void Close(BleFingerprint *f, bool close) {
     }
 }
 
-void Seen(const Ble::Advert *advertisedDevice) {
+unsigned long lastBleRxMs() { return lastAnyBleMs.load(std::memory_order_relaxed); }
 
+void Seen(const Ble::Advert *advertisedDevice) {
+    lastAnyBleMs.store(millis(), std::memory_order_relaxed);
     if (onSeen) onSeen(true);
+    uint32_t nkey = 0;
+    if (advertisedDevice->getNodeOrRefKey(nkey)) {
+        if (nkey != CHIPID) Neighbors::record(nkey, advertisedDevice->getRSSI());
+        if (onSeen) onSeen(false);
+        return;
+    }
     auto lease = GetFingerprint(advertisedDevice);
     if (lease && lease.fingerprint->seen(advertisedDevice) && onAdd)
         onAdd(lease.fingerprint);
@@ -305,6 +317,10 @@ bool removeConfig(const std::string &id) {
 }
 
 bool Config(std::string &id, std::string &json) {
+    // Node self-beacons are handled directly by NeighborMap; ignore their discovery aliases to save heap.
+    if (startsWith(id, "iBeacon:e5ca1ade-f007-ba11-0000-000000000000-")) {
+        return true;
+    }
     if (json.empty()) {
         return removeConfig(id);
     }
@@ -519,8 +535,10 @@ void CleanupOldFingerprints() {
             removeSlot(i);
     }
     if (!any) {
+        unsigned long lastRx = lastAnyBleMs.load(std::memory_order_relaxed);
+        bool recentBle = (lastRx != 0 && (millis() - lastRx) <= forgetMs);
         auto uptime = (unsigned long)(esp_timer_get_time() / 1000000ULL);
-        if (uptime > ALLOW_BLE_CONTROLLER_RESTART_AFTER_SECS) {
+        if (!recentBle && uptime > ALLOW_BLE_CONTROLLER_RESTART_AFTER_SECS) {
             Log.println("Bluetooth controller seems stuck, restarting");
             esp_restart();
         }

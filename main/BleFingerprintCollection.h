@@ -46,6 +46,7 @@ bool Config(std::string &id, std::string &json);
 void Close(BleFingerprint *f, bool close);
 void Count(BleFingerprint *f, bool counting);
 void Seen(const Ble::Advert *advertisedDevice);
+unsigned long lastBleRxMs();
 FingerprintLease GetFingerprint(const Ble::Advert *advertisedDevice);
 void CleanupOldFingerprints();
 FingerprintLease AcquireNext(size_t &cursor, bool cleanup = true);

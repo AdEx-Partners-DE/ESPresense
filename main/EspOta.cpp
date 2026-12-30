@@ -8,6 +8,7 @@
 #include "GUI.h"
 #include "HttpWebServer.h"
 #include "Logger.h"
+#include "Updater.h"
 #include "defaults.h"
 #include "esp_ota_ops.h"
 #include "mbedtls/md5.h"
@@ -123,6 +124,10 @@ void task(void* arg) {
         if (siscanf(pkt, "%u %u %u %39s", &cmd, &hostPort, &size, md5hex) != 4 || strnlen(md5hex, sizeof(md5hex)) != 32) continue;
         if (cmd != 0) {  // 0 = flash; 100 = filesystem, which we do not carry
             sendto(udp, "ERR: only flash", 15, 0, (sockaddr*)&from, fromLen);
+            continue;
+        }
+        if (!Updater::isBootConfirmed()) {
+            sendto(udp, "ERR: trial unconfirmed", 22, 0, (sockaddr*)&from, fromLen);
             continue;
         }
         // ponytail: no OTA password, same as the Arduino build (ArduinoOTA.setPassword was never called).

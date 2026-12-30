@@ -36,6 +36,8 @@ class Advert {
     std::string getManufacturerData() const;
     // iBeacon frame present: CRC-16 of the proximity UUID (no allocation).
     bool getIBeaconCrc(uint16_t& out) const;
+    // ESPresense node beacon (24-bit CHIPID) or static reference BC021 (0x80000000 | minor 51..59).
+    bool getNodeOrRefKey(uint32_t& outKey) const;
 
    private:
     // Walk the AD structures; fn(type, data, len) returns true to stop.

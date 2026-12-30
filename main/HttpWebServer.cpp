@@ -9,6 +9,7 @@
 #include "Enrollment.h"
 #include "HttpStatic.h"
 #include "Network.h"
+#include "Neighbors.h"
 #include "Settings.h"
 #include "TeleJson.h"
 #include "defaults.h"
@@ -238,11 +239,22 @@ esp_err_t serveScan(httpd_req_t* req) {
     return httpd_resp_send_chunk(req, nullptr, 0);
 }
 
+esp_err_t serveNeighbors(httpd_req_t* req) {
+    static char httpNbrBuf[1536];
+    size_t len = Neighbors::copySnapshotJson(httpNbrBuf, sizeof(httpNbrBuf));
+    if (len == 0) return sendJsonStr(req, "500 Internal Server Error", "{\"error\":\"neighbors format failed\"}");
+    commonHeaders(req);
+    httpd_resp_set_status(req, HTTPD_200);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, httpNbrBuf, len);
+}
+
 esp_err_t serveJson(httpd_req_t* req) {
     std::string path = uriPath(req);
     if (path == "/json/tele") return serveTele(req);
     if (path == "/json/template") return serveTemplate(req);
     if (path == "/json/scan") return serveScan(req);
+    if (path == "/json/neighbors") return serveNeighbors(req);
     if (servingJson) return sendJsonStr(req, "429 Too Many Requests", "Too Many Requests");
     // Streamed one device at a time through a small reused document, so it needs ~1 KB of
     // contiguous heap rather than one 12 KB document (which a C3 with WiFi + BLE rarely has).
