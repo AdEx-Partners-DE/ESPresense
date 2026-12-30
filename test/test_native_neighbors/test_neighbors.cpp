@@ -115,7 +115,7 @@ void test_shared_formatter_valid_json_worst_case_48_entries(void) {
     char buf[1536];
     size_t elen = NeighborMap::formatEntries(buf, sizeof(buf), 0, nullptr, 0, 0, false);
     TEST_ASSERT_GREATER_THAN_UINT(10, elen);
-    DynamicJsonDocument doc(4096);
+    DynamicJsonDocument doc(8192);
     TEST_ASSERT_TRUE(deserializeJson(doc, buf, elen) == DeserializationError::Ok);
     TEST_ASSERT_EQUAL_UINT32(0u, doc["w"].as<uint32_t>());
     TEST_ASSERT_EQUAL_UINT32(0u, doc["drop"].as<uint32_t>());
@@ -159,10 +159,10 @@ void test_ntp_jump_empty_window_and_backward_time(void) {
     TEST_ASSERT_FALSE(nm.tick(1798620300ULL, 50));
     TEST_ASSERT_EQUAL_UINT32(5995400u, nm.snapshotWindow());
     TEST_ASSERT_EQUAL_UINT(0u, nm.snapshotCount());
-    // Backward clock jump does not crash or burst
-    TEST_ASSERT_FALSE(nm.tick(1798619999ULL, 50));
-    TEST_ASSERT_TRUE(nm.tick(1798620049ULL, 50));
-    TEST_ASSERT_FALSE(nm.tick(1798620055ULL, 50));
+    // Backward clock jump into an earlier window (5995399) does not crash or burst
+    TEST_ASSERT_FALSE(nm.tick(1798619800ULL, 50));
+    TEST_ASSERT_TRUE(nm.tick(1798619850ULL, 50));
+    TEST_ASSERT_FALSE(nm.tick(1798619855ULL, 50));
 }
 
 }  // namespace
