@@ -9,4 +9,6 @@ bool SendOnline();
 bool SendDiscovery();
 bool Command(std::string& command, std::string& pay);
 void MarkOtaSuccess();
+void CheckBootRollback();
+void ConfirmBootGood();
 }  // namespace Updater

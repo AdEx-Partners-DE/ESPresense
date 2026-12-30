@@ -1,5 +1,6 @@
 #include "mqtt.h"
 
+#include <atomic>
 #include <memory>
 #include <set>
 
@@ -27,7 +28,9 @@ std::set<std::string> announcedTopics;
 namespace Mqtt {
 namespace {
 esp_mqtt_client_handle_t client = nullptr;
-bool isConnected = false;
+std::atomic<bool> isConnected{false};
+std::atomic<unsigned long> connectedAtMs{0};
+std::atomic<unsigned int> consecutiveShortSessions{0};
 std::string topicBuffer, payloadBuffer;
 
 std::string ownDiscoveryFilter;  // <prefix>/+/espresense_<chip>/+/config while subscribed
@@ -69,14 +72,23 @@ void onEvent(void*, esp_event_base_t, int32_t id, void* data) {
     auto* ev = (esp_mqtt_event_handle_t)data;
     switch ((esp_mqtt_event_id_t)id) {
         case MQTT_EVENT_CONNECTED:
-            isConnected = true;
+            connectedAtMs.store(millis(), std::memory_order_relaxed);
+            isConnected.store(true, std::memory_order_release);
             esp_mqtt_client_subscribe(client, "espresense/rooms/*/+/set", 1);
             esp_mqtt_client_subscribe(client, setTopic.c_str(), 1);
             esp_mqtt_client_subscribe(client, configTopic.c_str(), 1);
             GUI::Connected(true, true);
             break;
-        case MQTT_EVENT_DISCONNECTED:
-            isConnected = false;
+        case MQTT_EVENT_DISCONNECTED: {
+            unsigned long since = connectedAtMs.exchange(0, std::memory_order_relaxed);
+            if (since != 0) {
+                unsigned long dur = millis() - since;
+                if (dur < 60000UL)
+                    consecutiveShortSessions.fetch_add(1, std::memory_order_relaxed);
+                else
+                    consecutiveShortSessions.store(0, std::memory_order_relaxed);
+            }
+            isConnected.store(false, std::memory_order_release);
             online = false;
             // The broker may have come back without its retained messages (no persistence), and
             // Home Assistant then has no configs left to rediscover this node from.
@@ -84,6 +96,7 @@ void onEvent(void*, esp_event_base_t, int32_t id, void* data) {
             GUI::Connected(true, false);
             Log.println("Disconnected from MQTT");
             break;
+        }
         case MQTT_EVENT_SUBSCRIBED:
             // Retained messages follow the SUBACK, so the window starts here, not at the subscribe
             // call (which waits behind the discovery publishes). Late arrivals are still pruned.
@@ -159,7 +172,8 @@ void Setup(const std::string& uri, const std::string& user, const std::string& p
     cfg.session.last_will.msg = "offline";
     cfg.session.last_will.retain = true;
     cfg.session.keepalive = 60;
-    cfg.network.reconnect_timeout_ms = 3000;
+    // Jitter MQTT reconnect (3.0..6.0 s) per chip to avoid thundering-herd storms on broker restarts.
+    cfg.network.reconnect_timeout_ms = 3000 + static_cast<int>((CHIPID % 7) * 500);
     cfg.network.timeout_ms = 10000;
     cfg.buffer.size = 1024;
     // The TLS handshake runs on this task. Measured (#2595, ESP32): ~1,124 bytes used plain,
@@ -174,7 +188,15 @@ void Setup(const std::string& uri, const std::string& user, const std::string& p
     esp_mqtt_client_start(client);
 }
 
-bool connected() { return isConnected; }
+bool connected() { return isConnected.load(std::memory_order_acquire); }
+unsigned long connectedForMs() {
+    if (!isConnected.load(std::memory_order_acquire)) return 0;
+    unsigned long t = connectedAtMs.load(std::memory_order_relaxed);
+    if (t == 0) return 0;
+    return millis() - t;
+}
+unsigned int shortSessions() { return consecutiveShortSessions.load(std::memory_order_relaxed); }
+void resetShortSessions() { consecutiveShortSessions.store(0, std::memory_order_relaxed); }
 bool configured() { return client != nullptr; }
 
 void reconnect() {

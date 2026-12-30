@@ -19,6 +19,11 @@ namespace Mqtt {
 void Setup(const std::string& uri, const std::string& user, const std::string& pass,
            const std::string& clientId, const std::string& willTopic, std::string caPem);
 bool connected();
+// Milliseconds since the current MQTT connection was established (0 if disconnected).
+unsigned long connectedForMs();
+// Consecutive MQTT sessions that disconnected in under 60 s.
+unsigned int shortSessions();
+void resetShortSessions();
 // False when there's no client: the server setting couldn't be used, so reconnecting won't help.
 bool configured();
 void reconnect();

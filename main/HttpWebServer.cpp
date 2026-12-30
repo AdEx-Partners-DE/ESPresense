@@ -185,10 +185,64 @@ esp_err_t postTemplate(httpd_req_t* req) {
 bool servingJson = false;
 constexpr size_t ITEM_JSON_SIZE = 1024;  // one device or config entry, or the info header
 
+esp_err_t serveScan(httpd_req_t* req) {
+    if (servingJson) return sendJsonStr(req, "429 Too Many Requests", "Too Many Requests");
+    if (maxAllocHeap() < ITEM_JSON_SIZE + 1024)
+        return sendJsonStr(req, "429 Too Many Requests", "{\"error\":\"low memory\"}");
+    DynamicJsonDocument item(ITEM_JSON_SIZE);
+    if (item.capacity() == 0) return sendJsonStr(req, "429 Too Many Requests", "{\"error\":\"low memory\"}");
+    servingJson = true;
+    bool headerSent = false;
+    bool first = true;
+    ChunkWriter w{req};
+    auto raw = [&](const std::string& s) { w.write((const uint8_t*)s.data(), s.size()); };
+    auto beginBody = [&]() {
+        if (headerSent) return;
+        headerSent = true;
+        commonHeaders(req);
+        httpd_resp_set_type(req, "application/json");
+        JsonObject info = item.to<JsonObject>();
+        info["room"] = room;
+        info["bssid"] = Network::bssid();
+        info["ch"] = Network::channel();
+        info["rssi"] = Network::rssi();
+        info["pin_state"] = Network::pinState();
+        std::string head;
+        serializeJson(item, head);
+        head.pop_back();
+        raw(head);
+        raw(",\"aps\":[");
+    };
+    bool ok = Network::forEachScannedAp([&](const ApRecord& ap) {
+        beginBody();
+        item.clear();
+        JsonObject node = item.to<JsonObject>();
+        node["ssid"] = ap.ssid;
+        node["bssid"] = ap.bssid;
+        node["ch"] = ap.channel;
+        node["rssi"] = ap.rssi;
+        if (!first) raw(",");
+        first = false;
+        serializeJson(item, w);
+        return w.ok;
+    });
+    if (!ok && !headerSent) {
+        servingJson = false;
+        return sendJsonStr(req, "503 Service Unavailable", "{\"error\":\"scan unavailable\"}");
+    }
+    beginBody();
+    raw("]}");
+    w.flush();
+    servingJson = false;
+    if (!w.ok) return ESP_FAIL;
+    return httpd_resp_send_chunk(req, nullptr, 0);
+}
+
 esp_err_t serveJson(httpd_req_t* req) {
     std::string path = uriPath(req);
     if (path == "/json/tele") return serveTele(req);
     if (path == "/json/template") return serveTemplate(req);
+    if (path == "/json/scan") return serveScan(req);
     if (servingJson) return sendJsonStr(req, "429 Too Many Requests", "Too Many Requests");
     // Streamed one device at a time through a small reused document, so it needs ~1 KB of
     // contiguous heap rather than one 12 KB document (which a C3 with WiFi + BLE rarely has).

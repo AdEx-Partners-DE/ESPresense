@@ -62,6 +62,7 @@ Pure logic, no MCU.
 | `test_native_template` | Board template parsing (#2529) — only registered settings, validated values |
 | `test_native_watchdog` | Low-heap watchdog trip decision: debounce, and which floor is reported |
 | `test_native_tele` | `/json/tele` body builder: escaping, and refuse-rather-than-truncate |
+| `test_native_bssid` | Optional WiFi BSSID pin list parser (`BssidParser.h`): normalization, separators, truncation, and zero/broadcast/multicast rejection |
 | `test_native_output` | Relay power-on state, pin polarity, MQTT payload parsing |
 | `test_native_improv` | Improv Wi-Fi serial provisioning frames |
 | `test_native_ibeacon` | iBeacon parser keying a second fingerprint per UUID on one MAC (#2492) |

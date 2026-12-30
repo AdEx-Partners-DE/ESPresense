@@ -1,5 +1,6 @@
 #include "Updater.h"
 
+#include <cstring>
 #include <errno.h>
 
 #include "EspOta.h"
@@ -13,6 +14,7 @@
 #include "esp_ota_ops.h"
 #include "globals.h"
 #include "mqtt.h"
+#include "nvs.h"
 
 namespace Updater {
 
@@ -66,37 +68,9 @@ esp_err_t headEvent(esp_http_client_event_t* ev) {
 // HEAD the release URL without following the redirect: a Location that lacks our version
 // marker is a newer build. Store it and reboot into the update path.
 void checkForUpdates() {
-    auto versionMarker = getVersionMarker();
-    if (versionMarker.empty()) return;
-    auto url = getFirmwareUrl();
-    Log.printf("Checking for new firmware version at '%s'\n", url.c_str());
-    location.clear();
-    esp_http_client_config_t cfg = {};
-    cfg.url = url.c_str();
-    cfg.method = HTTP_METHOD_HEAD;
-    cfg.timeout_ms = 12000;
-    cfg.disable_auto_redirect = true;
-    cfg.event_handler = headEvent;
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.user_agent = userAgent();
-    esp_http_client_handle_t http = esp_http_client_init(&cfg);
-    if (!http) return;
-    esp_err_t err = esp_http_client_perform(http);
-    int code = esp_http_client_get_status_code(http);
-    esp_http_client_cleanup(http);
-    if (err != ESP_OK) {
-        Log.printf("Error on checking for update (%s)\n", esp_err_to_name(err));
-        return;
-    }
-    if (code > 300 && code < 400) {
-        if (location.find(versionMarker) == std::string::npos) {
-            Log.printf("Found new version: %s\n", location.c_str());
-            spurt("/update", location);
-            Log.println("Rebooting to start update");
-            esp_restart();
-        }
-    } else
-        Log.printf("Error on checking for update (sc=%d)\n", code);
+    // Disabled in fork builds so upstream releases never silently overwrite pinned fleet firmware.
+    Log.println("Auto-update check disabled in fork build (use explicit /update URL for OTA).");
+    return;
 }
 
 // The last HTTP status seen while updating, so a failure can say 404 rather than ESP_FAIL.
@@ -123,7 +97,14 @@ static void giveUp(const std::string& url, const char* what, esp_err_t err, cons
 }
 
 void firmwareUpdate() {
-    std::string url = startsWith(updateUrl, "http") ? updateUrl : getFirmwareUrl();
+    if (!startsWith(updateUrl, "http")) {
+        Log.println("Firmware update refused: explicit http(s) URL required in fork build");
+        Settings::remove("/update");
+        delay(200);
+        esp_restart();
+        return;
+    }
+    std::string url = updateUrl;
     autoUpdateAttempts++;
     GUI::Update(UPDATE_STARTED);
     HttpWebServer::UpdateStart();
@@ -208,8 +189,7 @@ bool SendOnline() {
 }
 
 bool SendDiscovery() {
-    return sendSwitchDiscovery("Auto Update", EC_CONFIG) && sendSwitchDiscovery("Arduino OTA", EC_CONFIG) &&
-           sendSwitchDiscovery("Prerelease", EC_CONFIG) && sendButtonDiscovery("Update", EC_DIAGNOSTIC);
+    return sendSwitchDiscovery("Arduino OTA", EC_CONFIG);
 }
 
 void ConnectToWifi(bool updating) {
@@ -226,6 +206,92 @@ void MarkOtaSuccess() {
         esp_ota_mark_app_valid_cancel_rollback();
 }
 
+static bool bootConfirmedGood = false;
+
+static uint64_t appShaTag(const esp_app_desc_t& desc) {
+    uint64_t tag = 0;
+    std::memcpy(&tag, desc.app_elf_sha256, sizeof(tag));
+    return tag;
+}
+
+// Application-level self-rollback for bootloaders without CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE:
+// track the running image by its ELF SHA-256 prefix (not slot address). If a newly booted OTA
+// image fails 5 boots without reaching 60 s of stable MQTT or 120 s of continuous IP, revert to
+// the other slot only if it matches good_sha or is a v5 ESP-IDF image.
+void CheckBootRollback() {
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    const esp_app_desc_t* curDesc = esp_app_get_description();
+    if (!running || !curDesc) return;
+    uint64_t curSha = appShaTag(*curDesc);
+    nvs_handle_t h;
+    if (nvs_open("ota_guard", NVS_READWRITE, &h) != ESP_OK) return;
+    uint64_t goodSha = 0;
+    uint64_t trialSha = 0;
+    uint8_t fails = 0;
+    nvs_get_u64(h, "good_sha", &goodSha);
+    nvs_get_u64(h, "trial_sha", &trialSha);
+    nvs_get_u8(h, "boot_fails", &fails);
+    if (goodSha == curSha) {
+        bootConfirmedGood = true;
+        if (fails != 0 || trialSha != 0) {
+            nvs_set_u8(h, "boot_fails", 0);
+            nvs_set_u64(h, "trial_sha", 0);
+            nvs_commit(h);
+        }
+        nvs_close(h);
+        return;
+    }
+    if (trialSha != curSha) {
+        fails = 0;
+        trialSha = curSha;
+        nvs_set_u64(h, "trial_sha", trialSha);
+    }
+    fails++;
+    if (fails >= 5) {
+        const esp_partition_t* other = esp_ota_get_next_update_partition(nullptr);
+        esp_app_desc_t otherDesc;
+        if (other && esp_ota_get_partition_description(other, &otherDesc) == ESP_OK) {
+            uint64_t otherSha = appShaTag(otherDesc);
+            bool safeTarget = otherSha != curSha &&
+                              ((goodSha != 0 && otherSha == goodSha) || std::strncmp(otherDesc.idf_ver, "v5", 2) == 0);
+            if (safeTarget) {
+                Log.printf("OTA self-rollback: %u failed boots on %s -> reverting to %s\n",
+                           (unsigned)fails, running->label, other->label);
+                nvs_set_u8(h, "boot_fails", 0);
+                nvs_set_u64(h, "trial_sha", 0);
+                nvs_commit(h);
+                nvs_close(h);
+                if (esp_ota_set_boot_partition(other) == ESP_OK) {
+                    delay(100);
+                    esp_restart();
+                }
+                return;
+            }
+            Log.printf("OTA self-rollback skipped: %s is neither good_sha nor v5\n", other->label);
+        }
+    }
+    nvs_set_u8(h, "boot_fails", fails);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+void ConfirmBootGood() {
+    if (bootConfirmedGood) return;
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    const esp_app_desc_t* curDesc = esp_app_get_description();
+    if (!running || !curDesc) return;
+    uint64_t curSha = appShaTag(*curDesc);
+    nvs_handle_t h;
+    if (nvs_open("ota_guard", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u64(h, "good_sha", curSha);
+    nvs_set_u64(h, "trial_sha", 0);
+    nvs_set_u8(h, "boot_fails", 0);
+    nvs_commit(h);
+    nvs_close(h);
+    bootConfirmedGood = true;
+    Log.printf("OTA self-rollback guard confirmed partition %s\n", running->label);
+}
+
 bool Command(std::string& command, std::string& pay) {
     if (command == "arduino_ota") {
         arduinoOtaEnabled = pay == "ON";
@@ -237,6 +303,11 @@ bool Command(std::string& command, std::string& pay) {
         prerelease = pay == "ON";
         spurt("/prerelease", toStr(prerelease));
     } else if (command == "update") {
+        if (!startsWith(pay, "http")) {
+            Log.println("OTA command ignored: explicit http(s) URL required in fork build");
+            Settings::remove("/update");
+            return true;
+        }
         spurt("/update", pay);
         esp_restart();
     } else

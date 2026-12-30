@@ -6,6 +6,8 @@
 
 #include "SettingsMigration.h"
 
+static UBaseType_t tmrStack = 0;
+
 // app0 size tells a Tasmota v11 layout (0x1D0000, left by SwitchbOTA) apart from ESPresense's own (0x1E0000)
 static const esp_partition_t *app0Partition() {
     static const esp_partition_t *app0 = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, nullptr);
@@ -50,6 +52,7 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
             && pub((roomsTopic + "/known_macs").c_str(), 0, true, BleFingerprintCollection::knownMacs.c_str())
             && pub((roomsTopic + "/known_irks").c_str(), 0, true, BleFingerprintCollection::knownIrks.c_str())
             && pub((roomsTopic + "/count_ids").c_str(), 0, true, BleFingerprintCollection::countIds.c_str())
+            && pub((roomsTopic + "/wifi_bssid").c_str(), 0, true, Settings::slurp("/wifi_bssid").c_str())
             && Updater::SendOnline()
             && Inputs::SendOnline()
             && Outputs::SendOnline()
@@ -62,7 +65,12 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
         }
     }
 
-    if (discovery && !sentDiscovery) {
+    if (Mqtt::connectedForMs() >= 60000UL) {
+        Updater::ConfirmBootGood();
+        Mqtt::resetShortSessions();
+    }
+
+    if (discovery && !sentDiscovery && Mqtt::connectedForMs() >= 60000UL) {
         if (sendConnectivityDiscovery()
             && sendTeleSensorDiscovery("Uptime", EC_DIAGNOSTIC, "{{ value_json.uptime }}", DEVICE_CLASS_NONE, "s")
             && sendTeleSensorDiscovery("Free Mem", EC_DIAGNOSTIC, "{{ value_json.freeHeap }}", DEVICE_CLASS_NONE, "bytes")
@@ -123,7 +131,19 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
     doc["firm"] = FIRMWARE;
     if (!board.empty()) doc["board"] = board;
 #endif
-    doc["rssi"] = Network::rssi();
+    int curRssi = 0, curCh = 0;
+    std::string curBssid;
+    Network::apInfo(curRssi, curCh, curBssid);
+    doc["rssi"] = curRssi;
+    doc["bssid"] = curBssid;
+    doc["ch"] = curCh;
+    doc["pin_state"] = Network::pinState();
+    if (int dr = Network::lastDisconnectReason()) doc["wifiDiscReason"] = dr;
+#ifdef FORK_BUILD
+    doc["build"] = FORK_BUILD;
+#else
+    doc["build"] = "fork-ap1";
+#endif
     if (auto app0 = app0Partition()) doc["app0"] = app0->size;
     Battery::SendTelemetry();
 
@@ -158,6 +178,7 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
     doc["loopStack"] = uxTaskGetStackHighWaterMark(nullptr);
     doc["bleStack"] = bleStack;
     if (auto left = Mqtt::stackLeft()) doc["mqttStack"] = left;
+    if (tmrStack) doc["tmrStack"] = tmrStack;
 
     if (pub(teleTopic.c_str(), 0, false, doc)) return true;
 
@@ -184,6 +205,7 @@ void setupNetwork() {
     room = Settings::string("room", ESPMAC, "Room");
     Settings::string("wifi-ssid", "", "WiFi SSID");
     Settings::pstring("wifi-password", "", "WiFi Password");
+    Settings::string("wifi_bssid", "", "Preferred WiFi BSSID(s), comma-separated (primary,backup)");
     Settings::pstring("ap-password", "", "Configuration AP Password");
     auto wifiTimeout = Settings::integer("wifi_timeout", DEFAULT_WIFI_TIMEOUT, "Seconds to wait for WiFi before captive portal (-1 = forever)");
     auto portalTimeout = 1000UL * Settings::integer("portal_timeout", DEFAULT_PORTAL_TIMEOUT, "Seconds to wait in captive portal before rebooting");
@@ -399,6 +421,29 @@ void onMqttMessage(const char *topic, const char *payload) {
             esp_restart();
         else if (command == "wifi-ssid" || command == "wifi-password")
             spurt("/" + command, pay);
+        else if (command == "wifi_bssid") {
+            // Only accept per-node topic; never allow wildcard rooms/*/wifi_bssid/set to create reboot loops.
+            if (top != roomsTopic + "/wifi_bssid/set") {
+                Log.printf("Ignored wildcard wifi_bssid/set on %s\n", top.c_str());
+                return;
+            }
+            std::vector<std::string> parsed;
+            if (!pay.empty() && !Network::parseBssidList(pay, parsed)) {
+                Log.printf("Invalid wifi_bssid payload refused: %s\n", pay.c_str());
+            } else {
+                std::string normalized;
+                for (size_t i = 0; i < parsed.size(); i++) {
+                    if (i) normalized += ",";
+                    normalized += parsed[i];
+                }
+                if (normalized != Settings::slurp("/wifi_bssid")) {
+                    if (spurt("/wifi_bssid", normalized)) {
+                        Log.printf("wifi_bssid updated to '%s'; restarting\n", normalized.c_str());
+                        esp_restart();
+                    }
+                }
+            }
+        }
         else if (command == "mqtt-url")
             setMqttUrl(pay);
         else if (command == "name")
@@ -426,8 +471,13 @@ void setupMqtt() {
 }
 
 // Every 3 s: bring the network back if it dropped, kick MQTT, and give up (restart) after 50
-// tries. esp_mqtt reconnects on its own once the network is up; this is the backstop.
-void reconnect(TimerHandle_t) {
+// tries. Also detects persistent short-session MQTT flapping (>= 5 sessions < 60 s) and triggers
+// a rate-limited, jittered WiFi re-association (avoiding the flapping AP).
+void reconnect(TimerHandle_t timer) {
+    static unsigned long lastFlapRecoveryMs = 0;
+    static unsigned int flapRecoveries = 0;
+    tmrStack = uxTaskGetStackHighWaterMark(nullptr);
+
     if (Network::isOnline() && Mqtt::connected()) {
         reconnectTries = 0;
         return;
@@ -439,6 +489,31 @@ void reconnect(TimerHandle_t) {
         setupMqtt();
         return;
     }
+
+    unsigned long tStart = millis();
+    if (Network::isOnline() && Mqtt::shortSessions() >= 5) {
+        unsigned long now = tStart;
+        unsigned long cooldown = 600000UL + static_cast<unsigned long>(CHIPID % 120U) * 1000UL;
+        if (lastFlapRecoveryMs == 0 || now - lastFlapRecoveryMs >= cooldown) {
+            if (lastFlapRecoveryMs != 0 && now - lastFlapRecoveryMs > 1800000UL)
+                flapRecoveries = 0;
+            flapRecoveries++;
+            bool hasPin = !Settings::slurp("/wifi_bssid").empty();
+            // Unpinned nodes avoid the flapping AP immediately on recovery #1; pinned nodes retry primary once first.
+            bool avoidCurrent = !hasPin || (flapRecoveries >= 2);
+            lastFlapRecoveryMs = now;
+            Mqtt::resetShortSessions();
+            Log.printf("%u MQTT flapping detected (recovery #%u, avoidCurrent=%d); re-associating WiFi\n",
+                       (unsigned)xPortGetCoreID(), flapRecoveries, avoidCurrent ? 1 : 0);
+            if (!Network::reconnectWifi(40, avoidCurrent))
+                esp_restart();
+            localIp = Network::localIP();
+            Mqtt::reconnect();
+            if (timer && millis() - tStart > 2500UL) xTimerReset(timer, 0);
+            return;
+        }
+    }
+
     Log.printf("%u Reconnect timer\n", (unsigned)xPortGetCoreID());
     if (reconnectTries++ > 50) {
         Log.println("Too many reconnect attempts; Restarting");
@@ -448,9 +523,11 @@ void reconnect(TimerHandle_t) {
         Log.printf("%u Reconnecting to Network...\n", (unsigned)xPortGetCoreID());
         if (!Network::connect(ethernetType, 2, 40, Network::hostname(), false))
             esp_restart();
+        localIp = Network::localIP();
     }
     Log.printf("%u Reconnecting to MQTT...\n", (unsigned)xPortGetCoreID());
     Mqtt::reconnect();
+    if (timer && millis() - tStart > 2500UL) xTimerReset(timer, 0);
 }
 
 void connectToMqtt() {
@@ -583,6 +660,11 @@ void setup() {
     Log.printf("Pre-Setup Free Mem: %lu\n", static_cast<unsigned long>(freeHeap()));
     heap_caps_register_failed_alloc_callback(heapCapsAllocFailedHook);
 
+    // Initialize NVS and run OTA self-rollback guard BEFORE Settings::begin() / WiFi init
+    // so early boot crashes are also counted and recovered.
+    Network::initNvs();
+    Updater::CheckBootRollback();
+
     SerialImprov::Setup();
     Settings::begin();
     // Once, before any setting is read: converts what v5 stores differently (SettingsMigration.h).
@@ -651,6 +733,15 @@ void loop() {
     static unsigned long lastSlowLoop = 0;
     if (millis() - lastSlowLoop > 5000) {
         lastSlowLoop = millis();
+        // Also confirm OTA image good after 120 s of continuous IP connectivity so a broker
+        // outage never rolls back healthy HTTP-reachable firmware.
+        static unsigned long ipOnlineSinceMs = 0;
+        if (Network::isOnline()) {
+            if (ipOnlineSinceMs == 0) ipOnlineSinceMs = lastSlowLoop;
+            else if (lastSlowLoop - ipOnlineSinceMs >= 120000UL) Updater::ConfirmBootGood();
+        } else {
+            ipOnlineSinceMs = 0;
+        }
         auto freeHeap = ::freeHeap();
         auto maxAlloc = maxAllocHeap();
         // maxAlloc as well as freeHeap: #2309's node logged "Low memory: ~20000 bytes free"

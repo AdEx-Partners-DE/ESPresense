@@ -1,8 +1,11 @@
 #include "Network.h"
 
+#include <atomic>
 #include <lwip/dns.h>
 #include <lwip/sockets.h>
 #include <string.h>
+
+#include "BssidParser.h"
 
 #include "HttpWebServer.h"
 #include "Logger.h"
@@ -40,6 +43,175 @@ constexpr int GOT_IP = BIT0, LINK_UP = BIT1, WIFI_STARTED = BIT2, ETH_LINK = BIT
 std::string hostName = "esp32";
 bool wifiStarted = false;
 volatile bool staConnecting = false;  // between esp_wifi_connect() and CONNECTED/DISCONNECTED
+std::atomic<int> lastDiscReason{0};
+std::atomic<const char*> currentPinState{"unpinned"};
+
+bool ethHasIp();
+bool waitForIp(int seconds, std::function<void()> kick, unsigned kickEveryMs);
+
+bool parseSingleBssid(const std::string& token, uint8_t out[6], std::string& norm) {
+    return BssidParser::parseSingle(token, out, norm);
+}
+
+bool connectWifiPhase(const std::string& ssid, const std::string& pw, const uint8_t* pinnedBssid,
+                      int seconds, const char* phaseLabel) {
+    if (seconds == 0) return false;
+    wifi_config_t sta = {};
+    strncpy((char*)sta.sta.ssid, ssid.c_str(), sizeof(sta.sta.ssid) - 1);
+    strncpy((char*)sta.sta.password, pw.c_str(), sizeof(sta.sta.password) - 1);
+    sta.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    sta.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    if (pinnedBssid) {
+        sta.sta.bssid_set = true;
+        memcpy(sta.sta.bssid, pinnedBssid, 6);
+    }
+    if (wifiStarted) {
+        esp_wifi_disconnect();
+        staConnecting = false;
+        delay(100);
+    }
+    if (!ethHasIp()) xEventGroupClearBits(events, LINK_UP | GOT_IP);
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    esp_err_t cfgErr = ESP_FAIL;
+    for (int tries = 0; tries < 5; tries++) {
+        cfgErr = esp_wifi_set_config(WIFI_IF_STA, &sta);
+        if (cfgErr == ESP_OK) break;
+        delay(100);
+    }
+    if (cfgErr != ESP_OK) {
+        Log.printf(" (%s: wifi_set_config err 0x%x)", phaseLabel, (unsigned)cfgErr);
+        return false;
+    }
+    esp_netif_set_hostname(staNetif, hostName.c_str());
+    if (!wifiStarted) {
+        wifiStarted = true;  // before start, so an Ethernet address arriving now can stop it
+        esp_wifi_start();
+        xEventGroupWaitBits(events, WIFI_STARTED, pdFALSE, pdTRUE, pdMS_TO_TICKS(2000));
+    }
+    currentPinState.store(phaseLabel, std::memory_order_relaxed);
+    staConnecting = esp_wifi_connect() == ESP_OK;
+
+    // Also recover when LINK_UP stays stuck without DHCP/IP for > 8 s.
+    unsigned long linkUpSince = 0;
+    bool ok = waitForIp(seconds, [&] {
+        EventBits_t bits = xEventGroupGetBits(events);
+        if (bits & LINK_UP) {
+            if (linkUpSince == 0) linkUpSince = millis();
+            else if (millis() - linkUpSince > 8000UL) {
+                Log.printf(" (%s: no IP, retrying)", phaseLabel);
+                linkUpSince = 0;
+                esp_wifi_disconnect();
+                staConnecting = false;
+            }
+        } else {
+            linkUpSince = 0;
+            if (!staConnecting) {
+                Log.print(".");
+                staConnecting = esp_wifi_connect() == ESP_OK;
+            }
+        }
+    }, 1000);
+    return ok;
+}
+
+bool bestOtherAp(const std::string& ssid, const uint8_t avoid[6], uint8_t out[6]) {
+    if (!wifiStarted) return false;
+    // Disconnect first so an in-progress connect attempt does not make scan_start fail with ESP_ERR_WIFI_STATE.
+    esp_wifi_disconnect();
+    staConnecting = false;
+    delay(100);
+    wifi_scan_config_t cfg = {};
+    cfg.ssid = (uint8_t*)ssid.c_str();
+    if (esp_wifi_scan_start(&cfg, true) != ESP_OK) return false;
+    wifi_ap_record_t rec;
+    int bestRssi = -85;
+    bool found = false;
+    while (esp_wifi_scan_get_ap_record(&rec) == ESP_OK) {
+        if (memcmp(rec.bssid, avoid, 6) != 0 && rec.rssi > bestRssi) {
+            bestRssi = rec.rssi;
+            memcpy(out, rec.bssid, 6);
+            found = true;
+        }
+    }
+    esp_wifi_clear_ap_list();
+    return found;
+}
+
+bool connectWifiOrdered(int wifiWaitSeconds, bool avoidCurrent, const uint8_t* avoidBssid) {
+    std::string ssid = Settings::slurp("/wifi-ssid");
+    std::string pw = Settings::slurp("/wifi-password");
+    if (ssid.empty()) return false;
+
+    std::vector<std::string> bssidStrs;
+    std::string rawPins = Settings::slurp("/wifi_bssid");
+    parseBssidList(rawPins, bssidStrs);
+
+    bool ok = false;
+    bool forever = wifiWaitSeconds < 0;
+    int budget = forever ? 60 : wifiWaitSeconds;
+
+    if (!bssidStrs.empty()) {
+        // Phase budget fits inside 40 s reconnect window: 12 s primary, 12 s backup, >= 16 s free fallback (or -1 if forever).
+        // When avoidCurrent is set, skip whichever pinned BSSID matches the flapping AP (primary or backup).
+        if (bssidStrs.size() >= 1 && budget > 0) {
+            uint8_t b[6];
+            std::string norm;
+            if (parseSingleBssid(bssidStrs[0], b, norm)) {
+                bool skip = avoidCurrent && avoidBssid && memcmp(b, avoidBssid, 6) == 0;
+                if (!skip) {
+                    int w = budget > 12 ? 12 : budget;
+                    Log.printf(" [pin primary %s %ds]", norm.c_str(), w);
+                    ok = connectWifiPhase(ssid, pw, b, w, "primary");
+                    budget -= w;
+                }
+            }
+        }
+        if (!ok && bssidStrs.size() >= 2 && budget > 0) {
+            uint8_t b[6];
+            std::string norm;
+            if (parseSingleBssid(bssidStrs[1], b, norm)) {
+                bool skip = avoidCurrent && avoidBssid && memcmp(b, avoidBssid, 6) == 0;
+                if (!skip) {
+                    int w = budget > 12 ? 12 : budget;
+                    Log.printf(" [pin backup %s %ds]", norm.c_str(), w);
+                    ok = connectWifiPhase(ssid, pw, b, w, "backup");
+                    budget -= w;
+                }
+            }
+        }
+        if (!ok && avoidCurrent && avoidBssid && budget > 0) {
+            uint8_t other[6];
+            if (bestOtherAp(ssid, avoidBssid, other)) {
+                int w = budget > 12 ? 12 : budget;
+                Log.printf(" [avoid->%02X:%02X:%02X:%02X:%02X:%02X %ds]",
+                           other[0], other[1], other[2], other[3], other[4], other[5], w);
+                ok = connectWifiPhase(ssid, pw, other, w, "avoid");
+                budget -= w;
+            }
+        }
+        if (!ok) {
+            int w = forever ? -1 : (budget >= 16 ? budget : 16);
+            Log.printf(" [pin fallback %ds]", w);
+            ok = connectWifiPhase(ssid, pw, nullptr, w, "fallback");
+        }
+    } else {
+        if (avoidCurrent && avoidBssid) {
+            uint8_t other[6];
+            if (bestOtherAp(ssid, avoidBssid, other)) {
+                int w = (!forever && budget < 12) ? budget : 12;
+                Log.printf(" [avoid->%02X:%02X:%02X:%02X:%02X:%02X %ds]",
+                           other[0], other[1], other[2], other[3], other[4], other[5], w);
+                ok = connectWifiPhase(ssid, pw, other, w, "avoid");
+                if (!forever) budget -= w;
+            }
+        }
+        if (!ok) {
+            int w = forever ? -1 : (budget > 0 ? budget : 16);
+            ok = connectWifiPhase(ssid, pw, nullptr, w, "unpinned");
+        }
+    }
+    return ok;
+}
 
 bool onEth() { return ethNetif && activeNetif == ethNetif; }
 
@@ -60,10 +232,16 @@ void onWifi(void*, esp_event_base_t base, int32_t id, void* data) {
                 staConnecting = false;
                 xEventGroupSetBits(events, LINK_UP);
                 break;
-            case WIFI_EVENT_STA_DISCONNECTED:
+            case WIFI_EVENT_STA_DISCONNECTED: {
                 staConnecting = false;
+                if (data && (xEventGroupGetBits(events) & LINK_UP)) {
+                    uint8_t reason = ((wifi_event_sta_disconnected_t*)data)->reason;
+                    if (reason != WIFI_REASON_ASSOC_LEAVE)
+                        lastDiscReason.store(reason, std::memory_order_relaxed);
+                }
                 xEventGroupClearBits(events, onEth() ? LINK_UP : LINK_UP | GOT_IP);  // still online via Ethernet
                 break;
+            }
         }
     } else if (base == IP_EVENT && (id == IP_EVENT_STA_GOT_IP || id == IP_EVENT_ETH_GOT_IP)) {
         activeNetif = (id == IP_EVENT_STA_GOT_IP && ethHasIp()) ? ethNetif : ((ip_event_got_ip_t*)data)->esp_netif;
@@ -326,12 +504,20 @@ bool initEthernet(int type) {
 #endif
 }  // namespace
 
-void Setup() {
+static bool nvsInitialized = false;
+
+void initNvs() {
+    if (nvsInitialized) return;
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         nvs_flash_erase();
         nvs_flash_init();
     }
+    nvsInitialized = true;
+}
+
+void Setup() {
+    initNvs();
     events = xEventGroupCreate();
     esp_netif_init();
     esp_event_loop_create_default();
@@ -373,7 +559,6 @@ bool connect(int ethernetType, int ethernetWaitSeconds, int wifiWaitSeconds, con
     }
 #endif
     std::string ssid = Settings::slurp("/wifi-ssid");
-    std::string pw = Settings::slurp("/wifi-password");
     if (ssid.empty()) {
         Log.println("First contact!\n");
         if (portal) Network::portal();
@@ -381,29 +566,7 @@ bool connect(int ethernetType, int ethernetWaitSeconds, int wifiWaitSeconds, con
     }
 
     Log.printf("Connecting to WiFi SSID '%s'", ssid.c_str());
-    wifi_config_t sta = {};
-    strncpy((char*)sta.sta.ssid, ssid.c_str(), sizeof(sta.sta.ssid) - 1);
-    strncpy((char*)sta.sta.password, pw.c_str(), sizeof(sta.sta.password) - 1);
-    sta.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
-    sta.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
-    if (wifiStarted) esp_wifi_disconnect();
-    esp_wifi_set_mode(WIFI_MODE_STA);
-    esp_wifi_set_config(WIFI_IF_STA, &sta);
-    esp_netif_set_hostname(staNetif, hostName.c_str());
-    if (!wifiStarted) {
-        wifiStarted = true;  // before start, so an Ethernet address arriving now can stop it
-        esp_wifi_start();
-        xEventGroupWaitBits(events, WIFI_STARTED, pdFALSE, pdTRUE, pdMS_TO_TICKS(2000));
-    }
-    staConnecting = esp_wifi_connect() == ESP_OK;
-
-    // Re-issue connect after each failed attempt; the driver does not retry on its own here.
-    bool ok = waitForIp(wifiWaitSeconds, [] {
-        if (!(xEventGroupGetBits(events) & LINK_UP) && !staConnecting) {
-            Log.print(".");
-            staConnecting = esp_wifi_connect() == ESP_OK;
-        }
-    }, 1000);
+    bool ok = connectWifiOrdered(wifiWaitSeconds, false, nullptr);
 
     if (!ok) {
         Log.println(" failed.");
@@ -416,9 +579,37 @@ bool connect(int ethernetType, int ethernetWaitSeconds, int wifiWaitSeconds, con
         Log.println(" connected Ethernet!");
         return true;
     }
-    Log.println(" connected WiFi!");
+    Log.printf(" connected WiFi! (%s %s ch=%d rssi=%d)\n",
+               currentPinState.load(std::memory_order_relaxed), bssid().c_str(), channel(), rssi());
     return true;
 }
+
+bool reconnectWifi(int wifiWaitSeconds, bool avoidCurrent) {
+    if (onEth()) return true;
+    uint8_t curBssid[6] = {0};
+    bool hasCur = false;
+    if (avoidCurrent) {
+        wifi_ap_record_t ap;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            memcpy(curBssid, ap.bssid, 6);
+            hasCur = true;
+        }
+    }
+    Log.printf("Re-associating WiFi (avoidCurrent=%d)", avoidCurrent ? 1 : 0);
+    bool ok = connectWifiOrdered(wifiWaitSeconds, avoidCurrent, hasCur ? curBssid : nullptr);
+    if (ok)
+        Log.printf(" re-associated (%s %s ch=%d rssi=%d)\n",
+                   currentPinState.load(std::memory_order_relaxed), bssid().c_str(), channel(), rssi());
+    else
+        Log.println(" re-association failed.");
+    return ok;
+}
+
+bool parseBssidList(const std::string& raw, std::vector<std::string>& out) {
+    return BssidParser::parseList(raw, out);
+}
+
+std::string pinState() { return onEth() ? "ethernet" : currentPinState.load(std::memory_order_relaxed); }
 
 bool isOnline() { return (xEventGroupGetBits(events) & GOT_IP) != 0; }
 
@@ -460,6 +651,22 @@ std::string bssid() {
     return Sprintf("%02X:%02X:%02X:%02X:%02X:%02X", ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5]);
 }
 
+void apInfo(int& rssiOut, int& channelOut, std::string& bssidOut) {
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        rssiOut = ap.rssi;
+        channelOut = ap.primary;
+        bssidOut = Sprintf("%02X:%02X:%02X:%02X:%02X:%02X",
+                           ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5]);
+    } else {
+        rssiOut = 0;
+        channelOut = 0;
+        bssidOut = "00:00:00:00:00:00";
+    }
+}
+
+int lastDisconnectReason() { return lastDiscReason.load(std::memory_order_relaxed); }
+
 std::vector<std::pair<std::string, int>> scanNetworks() {
     std::vector<std::pair<std::string, int>> out;
     wifi_mode_t mode;
@@ -485,6 +692,30 @@ std::vector<std::pair<std::string, int>> scanNetworks() {
         if (!found) out.emplace_back(ssid, recs[i].rssi);
     }
     return out;
+}
+
+bool forEachScannedAp(const std::function<bool(const ApRecord&)>& cb) {
+    if (onEth() || staConnecting) return false;
+    wifi_mode_t mode;
+    if (esp_wifi_get_mode(&mode) != ESP_OK) return false;
+    if (mode == WIFI_MODE_AP) esp_wifi_set_mode(WIFI_MODE_APSTA);
+    wifi_scan_config_t cfg = {};
+    if (esp_wifi_scan_start(&cfg, true) != ESP_OK) return false;
+    wifi_ap_record_t rec;
+    int count = 0;
+    while (count < 32 && esp_wifi_scan_get_ap_record(&rec) == ESP_OK) {
+        ApRecord r;
+        r.ssid = (const char*)rec.ssid;
+        r.bssid = Sprintf("%02X:%02X:%02X:%02X:%02X:%02X",
+                          rec.bssid[0], rec.bssid[1], rec.bssid[2],
+                          rec.bssid[3], rec.bssid[4], rec.bssid[5]);
+        r.channel = rec.primary;
+        r.rssi = rec.rssi;
+        count++;
+        if (!cb(r)) break;
+    }
+    esp_wifi_clear_ap_list();
+    return true;
 }
 
 }  // namespace Network
