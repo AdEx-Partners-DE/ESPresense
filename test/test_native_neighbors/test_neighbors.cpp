@@ -116,7 +116,7 @@ void test_shared_formatter_valid_json_worst_case_48_entries(void) {
     size_t elen = NeighborMap::formatEntries(buf, sizeof(buf), 0, nullptr, 0, 0, false);
     TEST_ASSERT_GREATER_THAN_UINT(10, elen);
     DynamicJsonDocument doc(4096);
-    TEST_ASSERT_EQUAL(DeserializationError::Ok, deserializeJson(doc, buf, elen));
+    TEST_ASSERT_TRUE(deserializeJson(doc, buf, elen) == DeserializationError::Ok);
     TEST_ASSERT_EQUAL_UINT32(0u, doc["w"].as<uint32_t>());
     TEST_ASSERT_EQUAL_UINT32(0u, doc["drop"].as<uint32_t>());
 
@@ -130,7 +130,7 @@ void test_shared_formatter_valid_json_worst_case_48_entries(void) {
     TEST_ASSERT_GREATER_THAN_UINT(1000, wlen);
     TEST_ASSERT_LESS_THAN_UINT(sizeof(buf), wlen);
     doc.clear();
-    TEST_ASSERT_EQUAL(DeserializationError::Ok, deserializeJson(doc, buf, wlen));
+    TEST_ASSERT_TRUE(deserializeJson(doc, buf, wlen) == DeserializationError::Ok);
     TEST_ASSERT_EQUAL_UINT32(5995400u, doc["w"].as<uint32_t>());
     TEST_ASSERT_EQUAL_UINT32(65535u, doc["drop"].as<uint32_t>());
     TEST_ASSERT_EQUAL_UINT(48, doc["n"].as<JsonObject>().size());
@@ -142,7 +142,7 @@ void test_shared_formatter_valid_json_worst_case_48_entries(void) {
     char small[120];
     size_t slen = NeighborMap::formatEntries(small, sizeof(small), 5995400u, worst, NeighborMap::MAX_ENTRIES, 7u, true);
     doc.clear();
-    TEST_ASSERT_EQUAL(DeserializationError::Ok, deserializeJson(doc, small, slen));
+    TEST_ASSERT_TRUE(deserializeJson(doc, small, slen) == DeserializationError::Ok);
     TEST_ASSERT_EQUAL_UINT32(7u, doc["drop"].as<uint32_t>());
 }
 
